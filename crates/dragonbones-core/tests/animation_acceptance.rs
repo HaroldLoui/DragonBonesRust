@@ -1021,3 +1021,64 @@ fn reset_to_pose_restores_uncovered_slot_displays_after_real_animation_switch() 
         "reset_to_pose=false 时 Idle 不覆盖槽目标，Shoot 的 displayIndex 残留应保留"
     );
 }
+
+#[test]
+fn nested_times_and_event_order_match_js_after_advancing() {
+    let folder =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/synthetic/features");
+    let ske = read_value(&folder.join("child_timing.json"));
+    let samples = read_value(&folder.join("child_timing_js.json"));
+    let log = EventLog::default();
+    let proxy = |log| {
+        let mut proxy = RecordingProxy::new(log);
+        proxy.record_all();
+        Box::new(proxy)
+    };
+    let mut factory = BaseFactory::new();
+    let child_events = log.clone();
+    factory.set_proxy_factory(move || proxy(child_events.clone()));
+    factory.parse_dragon_bones_data(&ske, "timing").unwrap();
+    let parent = factory
+        .build_armature("parent", "timing", "", "timing", proxy(log.clone()))
+        .unwrap();
+    factory
+        .attach_armature(factory.root_clock(), parent)
+        .unwrap();
+    let (child, _) = find_child_slot(&factory, parent);
+    factory
+        .armature_mut(parent)
+        .animation
+        .play(Some("walk"), -1)
+        .unwrap();
+    for (frame, sample) in samples.as_array().unwrap().iter().enumerate() {
+        if frame > 0 {
+            factory.advance_time(1.0 / 24.0);
+        }
+        for (i, arm) in [parent, child].into_iter().enumerate() {
+            let animation = &factory.armature(arm).animation;
+            let time = animation
+                .get_state("walk", -1)
+                .and_then(|s| animation.state(s))
+                .map(|s| s.current_time());
+            if frame == 0 && arm == child {
+                // D-4.36: the raw Animation API queues child playback until advance.
+                assert_eq!(time, None);
+                assert_eq!(sample["times"][i], 0);
+            } else {
+                assert!((time.unwrap() - sample["times"][i].as_f64().unwrap()).abs() < 1e-12);
+            }
+        }
+        let events: Vec<_> = log
+            .drain()
+            .into_iter()
+            .map(|e| {
+                let id = [parent, child]
+                    .iter()
+                    .position(|arm| Some(*arm) == e.armature)
+                    .unwrap();
+                serde_json::json!([id, e.event_type])
+            })
+            .collect();
+        assert_eq!(serde_json::json!(events), sample["events"], "frame {frame}");
+    }
+}

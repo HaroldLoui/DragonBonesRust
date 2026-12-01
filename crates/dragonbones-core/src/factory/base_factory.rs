@@ -1375,8 +1375,8 @@ impl BaseFactory {
     ///
     /// 用于皮肤来自另一份 `DragonBonesData` / `_tex.json` 的场景；调用方需先把
     /// source data 与 atlas 注册到 `data_map` / `atlas_map`，并把图集页加入
-    /// 适配层的 page 映射。`is_override` 通常传 `true`（没有同 data 的默认
-    /// 皮肤可回退）。
+    /// 适配层的 page 映射。缺失的 slot 先回退到来源骨架的默认皮肤；
+    /// 若仍缺失，`is_override` 决定是否清空目标 slot。
     pub fn replace_skin_with_atlas(
         &mut self,
         armature_idx: ArmatureIdx,

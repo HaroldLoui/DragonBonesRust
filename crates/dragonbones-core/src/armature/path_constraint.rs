@@ -1163,7 +1163,7 @@ mod tests {
     }
 
     #[test]
-    fn percent_position_sampling_produces_finite_positions() {
+    fn percent_position_spacing_and_tangents_match_js() {
         let mut path = PathConstraint {
             path_slot: SlotIdx(0),
             bones: Vec::new(),
@@ -1196,17 +1196,26 @@ mod tests {
             constant_speed: true,
             curve_lengths: Vec::new(),
         };
-        path.compute_bezier_curve(&info, 3, true, true, false);
-        for value in &path.positions[..9] {
-            assert!(
-                value.is_finite(),
-                "percent positions must be finite: {value}"
-            );
-        }
-        assert!(
-            path.positions[..9]
+        let samples: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../testdata/golden_path/percent_samples.json"
+        ))
+        .unwrap();
+        for sample in samples.as_array().unwrap() {
+            path.position = sample["position"].as_f64().unwrap();
+            path.spaces = vec![0.0, 0.25, 0.25];
+            path.compute_bezier_curve(&info, 3, true, true, true);
+            for (actual, expected) in path
+                .positions
                 .iter()
-                .any(|value| value.abs() > f64::EPSILON)
-        );
+                .zip(sample["positions"].as_array().unwrap())
+            {
+                let expected = expected.as_f64().unwrap();
+                assert!(
+                    (actual - expected).abs() < 1e-9,
+                    "position {}: {actual} vs {expected}",
+                    path.position
+                );
+            }
+        }
     }
 }
