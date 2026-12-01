@@ -3,19 +3,19 @@
 
 use std::sync::Arc;
 
-use bevy::asset::{AssetApp, AssetPlugin};
-use bevy::image::Image;
-use bevy::prelude::*;
-use dragonbones_bevy::{
+use crate::{
     AtlasAsset, DragonBonesArmature, DragonBonesCommand, DragonBonesInstance, DragonBonesPlugin,
     DragonBonesRuntime, DragonBonesSlotVisual, SkeletonAsset,
 };
+use bevy::asset::{AssetApp, AssetPlugin};
+use bevy::image::Image;
+use bevy::prelude::*;
 use dragonbones_core::model::TextureAtlasData;
 use dragonbones_core::parser::ObjectDataParser;
 use serde_json::{Value, json};
 
 fn skeleton(name: &str) -> Value {
-    json!({
+    let mut data = json!({
         "frameRate": 24,
         "name": name,
         "version": "5.5",
@@ -38,7 +38,23 @@ fn skeleton(name: &str) -> Value {
                 }
             ]
         }]
-    })
+    });
+    let arm = &mut data["armature"][0];
+    arm["name"] = json!(name);
+    for slot in ["fallback", "target_only"] {
+        arm["slot"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":slot, "parent":"root"}));
+        if name == "Target" || slot == "fallback" {
+            arm["skin"][0]["slot"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":slot,"display":[{"type":"image","name":name}]}));
+        }
+    }
+    arm["skin"].as_array_mut().unwrap().push(json!({"name":"unsupported","slot":[{"name":"s","display":[{"type":"armature","name":"child"}]}]}));
+    data
 }
 
 fn atlas(name: &str, texture: &str) -> TextureAtlasData {
@@ -110,7 +126,7 @@ fn replace_skin_from_another_skeleton_uses_its_texture() {
             DragonBonesArmature {
                 skeleton: target_skeleton,
                 atlas: target_atlas,
-                armature_name: "A".to_owned(),
+                armature_name: "Target".to_owned(),
                 animation: None,
             },
             Transform::default(),
@@ -123,22 +139,58 @@ fn replace_skin_from_another_skeleton_uses_its_texture() {
         .get::<DragonBonesInstance>(root)
         .expect("instance")
         .armature;
-    app.world_mut()
-        .write_message(DragonBonesCommand::replace_skin_from(
-            root,
-            "A",
-            "alt",
-            source_skeleton,
-            vec![source_atlas],
-        ));
-    app.update();
-
+    for (skin, expected) in [
+        ("unsupported", 0),
+        ("alt", 1),
+        ("alt", 1),
+        ("unsupported", 1),
+    ] {
+        app.world_mut()
+            .write_message(DragonBonesCommand::replace_skin_from(
+                root,
+                "Source",
+                skin,
+                source_skeleton.clone(),
+                vec![source_atlas.clone()],
+            ));
+        app.update();
+        let runtime = app.world().get_non_send::<DragonBonesRuntime>().unwrap();
+        assert_eq!(
+            runtime.bindings[&armature].extra_registrations.len(),
+            expected
+        );
+        assert_eq!(runtime.data_refs.values().sum::<usize>(), 1 + expected);
+        assert_eq!(runtime.atlas_refs.values().sum::<usize>(), 1 + expected);
+        assert_eq!(runtime.factory.data_map.len(), 1 + expected);
+        assert_eq!(runtime.factory.atlas_map.len(), 1 + expected);
+    }
     let (texture, atlas_name) = {
         let runtime = app
             .world()
             .get_non_send::<DragonBonesRuntime>()
             .expect("runtime");
-        let slot = &runtime.factory.armature(armature).slots[0];
+        let slots = &runtime.factory.armature(armature).slots;
+        let fallback = slots
+            .iter()
+            .find(|slot| slot.slot_name == "fallback")
+            .unwrap();
+        assert_eq!(
+            fallback.display_frames[0]
+                .raw_display_data
+                .as_ref()
+                .unwrap()
+                .name,
+            "Source"
+        );
+        assert!(
+            slots
+                .iter()
+                .find(|slot| slot.slot_name == "target_only")
+                .unwrap()
+                .display_frames
+                .is_empty()
+        );
+        let slot = slots.iter().find(|slot| slot.slot_name == "s").unwrap();
         (
             slot.texture_data
                 .as_ref()
@@ -155,6 +207,9 @@ fn replace_skin_from_another_skeleton_uses_its_texture() {
     );
 
     let mut query = app.world_mut().query::<&DragonBonesSlotVisual>();
-    let visual = query.iter(app.world()).next().expect("slot visual");
-    assert_eq!(visual.atlas_image, source_image);
+    assert!(
+        query
+            .iter(app.world())
+            .any(|visual| visual.atlas_image == source_image)
+    );
 }

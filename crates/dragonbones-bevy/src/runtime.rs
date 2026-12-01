@@ -228,7 +228,7 @@ impl DragonBonesRuntime {
 
     /// Removes registrations made for a build that failed before any armature
     /// bound them, without touching refcounts owned by live armatures.
-    fn drop_unretained_registration(&mut self, dragon_bones_key: &str, atlas_key: &str) {
+    pub(crate) fn drop_unretained_registration(&mut self, dragon_bones_key: &str, atlas_key: &str) {
         if self.data_refs.get(dragon_bones_key).copied().unwrap_or(0) == 0 {
             let _ = self.factory.data_map.shift_remove(dragon_bones_key);
         }
@@ -1056,3 +1056,7 @@ fn advance_dragonbones(time: Option<Res<Time>>, mut runtime: NonSendMut<DragonBo
     let delta = time.map_or(0.0, |time| time.delta_secs() as f64);
     runtime.factory.advance_time(delta);
 }
+
+#[cfg(test)]
+#[path = "runtime_cross_data_tests.rs"]
+mod cross_data_tests;

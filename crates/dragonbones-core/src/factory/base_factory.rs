@@ -1386,53 +1386,55 @@ impl BaseFactory {
         is_override: bool,
         exclude: &[&str],
     ) -> bool {
-        let armature_name = self.armature(armature_idx).armature_name.clone();
-        let default_skin = self
-            .get_armature_data(&armature_name, db_name)
-            .and_then(|armature| {
-                armature
-                    .default_skin
-                    .as_deref()
-                    .and_then(|name| armature.get_skin(name))
-                    .cloned()
-            });
-        // A1 只支持贴图 / mesh 显示；子骨架 display 需要运行时 build 子骨架，
-        // 留给 A2。先整体校验，避免部分槽被改写后才失败。
-        for slot_name in skin.displays.keys() {
-            if exclude.contains(&slot_name.as_str()) {
-                continue;
-            }
-            if let Some(displays) = skin.get_displays(slot_name)
-                && displays
-                    .iter()
-                    .flatten()
-                    .any(|display| matches!(display.kind, DisplayKind::Armature { .. }))
-            {
-                log::warn!(
-                    "replace_skin: armature display is not supported yet (slot `{slot_name}`)"
-                );
-                return false;
-            }
-        }
-
-        let mut success = false;
-        for slot_name in skin.displays.keys() {
-            if exclude.contains(&slot_name.as_str()) {
+        let source = self.get_armature_data(&skin.parent, db_name);
+        let default_skin = source.and_then(|armature| {
+            armature
+                .default_skin
+                .as_deref()
+                .and_then(|name| armature.get_skin(name))
+        });
+        let mut replacements = Vec::new();
+        for (slot_index, slot) in self.armature(armature_idx).slots.iter().enumerate() {
+            let name = slot.slot_name.as_str();
+            if exclude.contains(&name) {
                 continue;
             }
             let displays = skin
-                .get_displays(slot_name)
-                .map(<[Option<DisplayData>]>::to_vec)
-                .or_else(|| {
-                    if is_override {
-                        None
-                    } else {
-                        default_skin
-                            .as_ref()
-                            .and_then(|skin| skin.get_displays(slot_name))
-                            .map(<[Option<DisplayData>]>::to_vec)
-                    }
-                });
+                .get_displays(name)
+                .or_else(|| default_skin?.get_displays(name));
+            if displays.is_some_and(|frames| {
+                frames
+                    .iter()
+                    .flatten()
+                    .any(|d| matches!(d.kind, DisplayKind::Armature { .. }))
+            }) {
+                // An unchanged nested default display already owns a live child instance.
+                let target = self.armature(armature_idx);
+                if skin.get_displays(name).is_none()
+                    && skin.parent == target.armature_name
+                    && self
+                        .data_map
+                        .get(db_name)
+                        .is_some_and(|data| Arc::ptr_eq(data, &target.data))
+                    && displays.is_some_and(|frames| {
+                        frames
+                            .iter()
+                            .eq(slot.display_frames.iter().map(|f| &f.raw_display_data))
+                            && slot.display_frames.iter().all(|f| {
+                                f.display_data.is_none()
+                                    && matches!(f.display, Some(DisplayHandle::Armature(_)))
+                            })
+                    })
+                {
+                    continue;
+                }
+                log::warn!("replace_skin: armature display is not supported yet (slot `{name}`)");
+                return false;
+            }
+            replacements.push((slot_index, displays.map(<[_]>::to_vec)));
+        }
+        let mut success = false;
+        for (slot_index, displays) in replacements {
             if let Some(displays) = displays {
                 // 先解析纹理（不可变借用），再拿槽的可变借用。
                 let textures: Vec<Option<(TextureData, f64, TextureAtlasRef)>> = displays
@@ -1444,13 +1446,7 @@ impl BaseFactory {
                     })
                     .collect();
                 let armature = self.armature_mut(armature_idx);
-                let Some(slot) = armature
-                    .slots
-                    .iter_mut()
-                    .find(|slot| slot.slot_name == *slot_name)
-                else {
-                    continue;
-                };
+                let slot = &mut armature.slots[slot_index];
                 slot.set_display_frame_count(displays.len());
                 for (index, (display, texture)) in displays.into_iter().zip(textures).enumerate() {
                     let index = index as i32;
@@ -1475,13 +1471,7 @@ impl BaseFactory {
                 success = true;
             } else if is_override {
                 let armature = self.armature_mut(armature_idx);
-                if let Some(slot) = armature
-                    .slots
-                    .iter_mut()
-                    .find(|slot| slot.slot_name == *slot_name)
-                {
-                    slot.set_display_frame_count(0);
-                }
+                armature.slots[slot_index].set_display_frame_count(0);
             }
         }
         success
