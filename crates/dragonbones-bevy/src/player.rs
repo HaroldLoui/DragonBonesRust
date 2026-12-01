@@ -874,32 +874,22 @@ fn apply_replace_skin_from(
         return Err("cross-data skin replacement needs at least one atlas".to_owned());
     }
 
+    if !runtime.bindings.contains_key(&instance.armature) {
+        return Err(format!(
+            "armature {:?} has no adapter binding",
+            instance.armature
+        ));
+    }
     runtime
         .factory
         .data_map
         .entry(source_db_key.clone())
         .or_insert_with(|| Arc::clone(&source.data));
-    let list = runtime
+    runtime
         .factory
         .atlas_map
         .entry(source_atlas_key.clone())
-        .or_default();
-    for data in atlas_datas {
-        if !list.contains(&data) {
-            list.push(data);
-        }
-    }
-    {
-        let binding = runtime
-            .bindings
-            .get_mut(&instance.armature)
-            .ok_or_else(|| format!("armature {:?} has no adapter binding", instance.armature))?;
-        binding.atlas_sets.insert(source_atlas_key.clone(), pages);
-        binding
-            .extra_registrations
-            .push((source_db_key.clone(), source_atlas_key.clone()));
-    }
-    runtime.retain_data(&source_db_key, &source_atlas_key);
+        .or_insert(atlas_datas);
 
     if !runtime.factory.replace_skin_with_atlas(
         instance.armature,
@@ -909,10 +899,22 @@ fn apply_replace_skin_from(
         true,
         &[],
     ) {
+        runtime.drop_unretained_registration(&source_db_key, &source_atlas_key);
         return Err(format!(
             "cross-data skin `{skin_name}` could not be applied to armature {:?}",
             instance.armature
         ));
+    }
+    let binding = runtime
+        .bindings
+        .get_mut(&instance.armature)
+        .expect("checked binding");
+    if !binding.atlas_sets.contains_key(&source_atlas_key) {
+        binding.atlas_sets.insert(source_atlas_key.clone(), pages);
+        binding
+            .extra_registrations
+            .push((source_db_key.clone(), source_atlas_key.clone()));
+        runtime.retain_data(&source_db_key, &source_atlas_key);
     }
     runtime.factory.advance_one(instance.armature, 0.0);
     Ok(())

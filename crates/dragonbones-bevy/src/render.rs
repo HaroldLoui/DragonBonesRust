@@ -311,6 +311,7 @@ fn build_slot_geometry(
             write_positions(&mut mesh, &positions);
             return (mesh, SlotRenderKind::ArmatureSpace, None, Some(data));
         }
+        update_unskinned_positions(&mut data, slot_deform(slot), &mut mesh);
         return (mesh, SlotRenderKind::Local, None, Some(data));
     }
 
@@ -746,6 +747,79 @@ mod tests {
             .expect("armature");
         factory.advance_one(idx, 0.0);
         (factory, idx)
+    }
+
+    #[test]
+    fn real_weighted_mesh_and_ffd_vertices_match_pixi() {
+        let fixtures = assets_dir().join("../testdata/dbbin");
+        for format in ["binary", "json"] {
+            let mut factory = BaseFactory::new();
+            if format == "binary" {
+                let bytes = std::fs::read(fixtures.join("weighted_dragon.dbbin")).unwrap();
+                factory
+                    .parse_dragon_bones_data_binary(&bytes, "db")
+                    .unwrap();
+            } else {
+                let ske = serde_json::from_slice(
+                    &std::fs::read(assets_dir().join("龙/龙_ske.json")).unwrap(),
+                )
+                .unwrap();
+                factory.parse_dragon_bones_data(&ske, "db").unwrap();
+            }
+            let atlas = serde_json::from_slice(
+                &std::fs::read(assets_dir().join("龙/龙_tex.json")).unwrap(),
+            )
+            .unwrap();
+            assert!(factory.parse_texture_atlas_data(&atlas, "db"));
+            let idx = factory
+                .build_armature(
+                    "armatureName",
+                    "db",
+                    "",
+                    "db",
+                    Box::new(NullArmatureProxy::new()),
+                )
+                .unwrap();
+            factory.attach_armature(factory.root_clock(), idx).unwrap();
+            let samples: Value = serde_json::from_slice(
+                &std::fs::read(fixtures.join("weighted_dragon_vertices.json")).unwrap(),
+            )
+            .unwrap();
+            let mut frame = 0;
+            for sample in samples.as_array().unwrap() {
+                while frame < sample["frame"].as_u64().unwrap() {
+                    if frame == 0 {
+                        factory
+                            .armature_mut(idx)
+                            .animation
+                            .goto_and_play_by_time("stand", 0.0, -1)
+                            .unwrap();
+                    }
+                    factory.advance_time(1.0 / 24.0);
+                    frame += 1;
+                }
+                let arm = factory.armature(idx);
+                for (name, expected) in sample["slots"].as_object().unwrap() {
+                    let slot = arm.slots.iter().find(|s| &s.slot_name == name).unwrap();
+                    let (mesh, _, _, _) =
+                        build_slot_visual(slot, arm, UVec2::splat(1024), arm.armature_data().scale);
+                    let Some(VertexAttributeValues::Float32x3(vertices)) =
+                        mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+                    else {
+                        panic!("missing positions")
+                    };
+                    let expected = expected.as_array().unwrap();
+                    assert_eq!(vertices.len() * 2, expected.len());
+                    for (actual, want) in vertices.iter().flat_map(|v| &v[..2]).zip(expected) {
+                        let want = want.as_f64().unwrap();
+                        assert!(
+                            (f64::from(*actual) - want).abs() < 1e-4,
+                            "{format} frame {frame} slot {name}: {actual} vs {want}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -1,0 +1,9 @@
+{
+  "name":"timing","version":"5.5","frameRate":24,
+  "armature":[
+    {"name":"parent","bone":[{"name":"root"}],"slot":[{"name":"slot","parent":"root"}],
+     "skin":[{"slot":[{"name":"slot","display":[{"type":"armature","name":"child","inheritAnimation":true}]}]}],
+     "animation":[{"name":"idle","duration":24},{"name":"walk","duration":24}]},
+    {"name":"child","bone":[{"name":"root"}],"animation":[{"name":"idle","duration":24},{"name":"walk","duration":24}]}
+  ]
+}
