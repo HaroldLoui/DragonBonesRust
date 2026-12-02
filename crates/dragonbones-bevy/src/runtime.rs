@@ -578,7 +578,7 @@ fn spawn_armature_slots(
     // One shared material per (atlas page, blend mode) used by this armature;
     // the key set is what cleanup releases.
     let mut armature_materials: HashMap<MaterialKey, Handle<DragonBonesMaterial>> = HashMap::new();
-    for slot in &armature.slots {
+    for slot in armature.get_slots() {
         let page_index = slot
             .texture_atlas_ref()
             .map_or(0, |atlas| atlas.index)
@@ -642,7 +642,7 @@ fn child_armature_refs(
 ) -> Vec<(ArmatureIdx, Entity)> {
     let mut seen = HashSet::new();
     let mut refs = Vec::new();
-    for (order, slot) in armature.slots.iter().enumerate() {
+    for (order, slot) in armature.get_slots().enumerate() {
         let Some(&slot_entity) = slot_entities.get(order) else {
             continue;
         };

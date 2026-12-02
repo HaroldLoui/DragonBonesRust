@@ -371,8 +371,7 @@ impl BaseFactory {
             }
 
             let children: Vec<_> = armature
-                .slots
-                .iter()
+                .get_slots()
                 .rev()
                 .filter_map(|slot| slot.child_armature)
                 .collect();
@@ -624,11 +623,11 @@ impl BaseFactory {
         &self,
         texture_atlas_name: &str,
         texture_name: &str,
-    ) -> Option<(TextureData, f64, TextureAtlasRef)> {
+    ) -> Option<(Arc<TextureData>, f64, TextureAtlasRef)> {
         // ① :85-92
         if let Some(texture_atlas_list) = self.atlas_map.get(texture_atlas_name) {
             for (index, texture_atlas_data) in texture_atlas_list.iter().enumerate() {
-                if let Some(texture_data) = texture_atlas_data.get_texture(texture_name) {
+                if let Some(texture_data) = texture_atlas_data.textures.get(texture_name) {
                     return Some((
                         texture_data.clone(),
                         texture_atlas_data.scale,
@@ -646,7 +645,7 @@ impl BaseFactory {
             for (name, texture_atlas_list) in &self.atlas_map {
                 for (index, texture_atlas_data) in texture_atlas_list.iter().enumerate() {
                     if texture_atlas_data.auto_search
-                        && let Some(texture_data) = texture_atlas_data.get_texture(texture_name)
+                        && let Some(texture_data) = texture_atlas_data.textures.get(texture_name)
                     {
                         return Some((
                             texture_data.clone(),
@@ -867,9 +866,9 @@ impl BaseFactory {
         atlas_name: &str,
         index: usize,
         texture_name: &str,
-    ) -> Option<(TextureData, f64, TextureAtlasRef)> {
+    ) -> Option<(Arc<TextureData>, f64, TextureAtlasRef)> {
         let texture_atlas = self.atlas_map.get(atlas_name)?.get(index)?;
-        let texture_data = texture_atlas.get_texture(texture_name)?;
+        let texture_data = texture_atlas.textures.get(texture_name)?;
         Some((
             texture_data.clone(),
             texture_atlas.scale,
@@ -887,45 +886,38 @@ impl BaseFactory {
     pub fn refresh_slot_texture(&mut self, armature_idx: ArmatureIdx, slot_idx: SlotIdx) -> bool {
         let Some((atlas_name, page, texture_name, frame_index)) = ({
             let armature = self.armature(armature_idx);
-            armature
-                .slots
-                .iter()
-                .find(|slot| slot.idx == slot_idx)
-                .and_then(|slot| {
-                    let frame_index = slot.display_frame?;
-                    let atlas = slot
-                        .display_frames
-                        .get(frame_index)?
-                        .texture_atlas
-                        .as_ref()?;
-                    let texture = slot
-                        .display_frames
-                        .get(frame_index)?
-                        .texture_data
-                        .as_ref()?;
-                    Some((
-                        atlas.name.clone(),
-                        atlas.index,
-                        texture.name.clone(),
-                        frame_index,
-                    ))
-                })
+            armature.slots.get(slot_idx.index()).and_then(|slot| {
+                let frame_index = slot.display_frame?;
+                let atlas = slot
+                    .display_frames
+                    .get(frame_index)?
+                    .texture_atlas
+                    .as_ref()?;
+                let texture = slot
+                    .display_frames
+                    .get(frame_index)?
+                    .texture_data
+                    .as_ref()?;
+                Some((
+                    atlas.name.clone(),
+                    atlas.index,
+                    texture.name.clone(),
+                    frame_index,
+                ))
+            })
         }) else {
             return false;
         };
 
         let resolved = self._get_texture_data_from_page(&atlas_name, page, &texture_name);
         let armature = self.armature_mut(armature_idx);
-        let Some(slot) = armature.slots.iter_mut().find(|slot| slot.idx == slot_idx) else {
+        let Some(slot) = armature.slots.get_mut(slot_idx.index()) else {
             return false;
         };
         match resolved {
-            Some((texture, scale, atlas)) => slot.replace_texture_data_with_atlas_ref(
-                Some(texture),
-                scale,
-                Some(atlas),
-                frame_index as i32,
-            ),
+            Some((texture, scale, atlas)) => {
+                slot.replace_shared_texture(Some(texture), scale, Some(atlas), frame_index as i32)
+            }
             None => slot.replace_texture_data(None, frame_index as i32),
         }
         true
@@ -1036,7 +1028,7 @@ impl BaseFactory {
             }
             seen.push(current);
             if let Some(armature) = self.armatures[current as usize].as_ref() {
-                for slot in &armature.slots {
+                for slot in armature.get_slots() {
                     if let Some(child) = slot.child_armature {
                         // Slot.ts:511/548 运行时回指
                         pending.push(child.0);
@@ -1207,7 +1199,7 @@ impl BaseFactory {
         armature_idx: ArmatureIdx,
         display: &DisplayData,
         atlas_name: Option<&str>,
-    ) -> Option<(TextureData, f64, TextureAtlasRef)> {
+    ) -> Option<(Arc<TextureData>, f64, TextureAtlasRef)> {
         let stored = self.armature(armature_idx).texture_atlas_name.clone();
         let atlas_name = atlas_name.unwrap_or(&stored);
         match display.kind {
@@ -1226,7 +1218,12 @@ impl BaseFactory {
         display_data: Option<DisplayData>,
         display_index: i32,
     ) {
-        let _ = self.replace_display_checked(armature_idx, slot_idx, display_data, display_index);
+        let _ = self.replace_display_checked(
+            armature_idx,
+            slot_idx,
+            display_data.map(Arc::new),
+            display_index,
+        );
     }
 
     /// `replace_display` 的带校验版本：同时刷新帧的 `TextureData`，返回是否命中槽。
@@ -1234,7 +1231,7 @@ impl BaseFactory {
         &mut self,
         armature_idx: ArmatureIdx,
         slot_idx: SlotIdx,
-        display_data: Option<DisplayData>,
+        display_data: Option<Arc<DisplayData>>,
         display_index: i32,
     ) -> bool {
         // 先解析纹理（不可变借用），再做槽的可变借用。
@@ -1243,7 +1240,7 @@ impl BaseFactory {
             .and_then(|display| self.resolve_display_texture(armature_idx, display, None));
 
         let armature = self.armature_mut(armature_idx);
-        let Some(slot) = armature.slots.iter_mut().find(|slot| slot.idx == slot_idx) else {
+        let Some(slot) = armature.slots.get_mut(slot_idx.index()) else {
             return false;
         };
         let mut display_index = display_index;
@@ -1254,7 +1251,7 @@ impl BaseFactory {
             }
         }
 
-        slot.replace_display_data(display_data.clone(), display_index);
+        slot.replace_shared_display(display_data.clone(), display_index);
         match display_data.as_ref() {
             Some(display)
                 if matches!(
@@ -1263,13 +1260,12 @@ impl BaseFactory {
                 ) =>
             {
                 match resolved {
-                    Some((texture, atlas_scale, atlas)) => slot
-                        .replace_texture_data_with_atlas_ref(
-                            Some(texture),
-                            atlas_scale,
-                            Some(atlas),
-                            display_index,
-                        ),
+                    Some((texture, atlas_scale, atlas)) => slot.replace_shared_texture(
+                        Some(texture),
+                        atlas_scale,
+                        Some(atlas),
+                        display_index,
+                    ),
                     None => slot.replace_texture_data(None, display_index),
                 }
             }
@@ -1310,7 +1306,7 @@ impl BaseFactory {
                     .as_deref()
                     .and_then(|skin_name| armature.get_skin(skin_name))
             })
-            .and_then(|skin| skin.get_display(slot_name, display_name))
+            .and_then(|skin| skin.shared_display(slot_name, display_name))
             .cloned();
         let Some(display) = display else {
             return false;
@@ -1336,17 +1332,17 @@ impl BaseFactory {
                     .and_then(|skin_name| armature.get_skin(skin_name))
             })
             .and_then(|skin| skin.get_displays(slot_name))
-            .map(<[Option<DisplayData>]>::to_vec);
+            .map(<[_]>::to_vec);
         let Some(displays) = displays else {
             return;
         };
         let armature = self.armature_mut(armature_idx);
-        let Some(slot) = armature.slots.iter_mut().find(|slot| slot.idx == slot_idx) else {
+        let Some(slot) = armature.slots.get_mut(slot_idx.index()) else {
             return;
         };
         slot.set_display_frame_count(displays.len());
         for (index, display) in displays.into_iter().enumerate() {
-            self.replace_display(armature_idx, slot_idx, display, index as i32);
+            self.replace_display_checked(armature_idx, slot_idx, display, index as i32);
         }
     }
 
@@ -1437,7 +1433,7 @@ impl BaseFactory {
         for (slot_index, displays) in replacements {
             if let Some(displays) = displays {
                 // 先解析纹理（不可变借用），再拿槽的可变借用。
-                let textures: Vec<Option<(TextureData, f64, TextureAtlasRef)>> = displays
+                let textures: Vec<Option<(Arc<TextureData>, f64, TextureAtlasRef)>> = displays
                     .iter()
                     .map(|display| {
                         display.as_ref().and_then(|display| {
@@ -1450,14 +1446,9 @@ impl BaseFactory {
                 slot.set_display_frame_count(displays.len());
                 for (index, (display, texture)) in displays.into_iter().zip(textures).enumerate() {
                     let index = index as i32;
-                    slot.replace_raw_display_data(display.clone(), index);
+                    slot.replace_shared_raw_display(display.clone(), index);
                     if let Some((texture, atlas_scale, atlas)) = texture {
-                        slot.replace_texture_data_with_atlas_ref(
-                            Some(texture),
-                            atlas_scale,
-                            Some(atlas),
-                            index,
-                        );
+                        slot.replace_shared_texture(Some(texture), atlas_scale, Some(atlas), index);
                     } else {
                         slot.replace_texture_data(None, index);
                     }
@@ -1507,8 +1498,7 @@ impl BaseFactory {
                 return true;
             };
             armature
-                .slots
-                .iter()
+                .get_slots()
                 .filter_map(|slot| {
                     let child = slot.child_armature?;
                     let display_index = usize::try_from(slot.display_index.max(0)).ok()?;
@@ -1576,13 +1566,13 @@ impl BaseFactory {
                 ConstraintType::IK => {
                     // TS:231-234 `borrowObject(IKConstraint)` + `init` + `_addConstraint`
                     let mut constraint = Constraint::default(); // 借池对象 → Rust Default（= _onClear 态）
-                    constraint.init(constraint_data, &mut armature.bones, &mut armature.slots);
+                    constraint.init(constraint_data, &mut armature.bones, &armature.slots);
                     armature.add_constraint(constraint); // TS `_addConstraint`
                 }
                 ConstraintType::Path => {
                     // TS:235-239：建 `PathConstraint` 真身（P1-2）
                     let mut constraint = Constraint::default();
-                    constraint.init(constraint_data, &mut armature.bones, &mut armature.slots);
+                    constraint.init(constraint_data, &mut armature.bones, &armature.slots);
                     if constraint.path.is_some() {
                         armature.add_constraint(constraint);
                     }
@@ -1637,7 +1627,7 @@ impl BaseFactory {
         };
 
         // TS:184-195 skinSlots 合并（要点 2）
-        let mut skin_slots: IndexMap<&str, &[Option<DisplayData>]> = IndexMap::new();
+        let mut skin_slots: IndexMap<&str, &[Option<Arc<DisplayData>>]> = IndexMap::new();
         for (slot_name, displays) in &default_skin.displays {
             skin_slots.insert(slot_name.as_str(), displays.as_slice()); // :185-188（引用无深拷贝）
         }
@@ -1688,12 +1678,7 @@ impl BaseFactory {
             }
 
             if let Some(display_datas) = display_datas {
-                // 安全论证：本段用**位置下标** `armature.slots[slot_idx.index()]`（:698-752
-                // 共 5 处）而非按名查槽——build 期 slots 恒创建序（本循环就是唯一写入方、
-                // 首次 advance 排序之前），`Slot::init` 预置的 `idx == 在数组中的位置`，
-                // 按 idx 下标即按位置；**运行期** `Armature::advance_time` ③ 会重排 slots
-                // （zIndex*1000+zOrder 稳定排序）→ 重排后 `idx` 不再等于位置，任何运行期
-                // 路径都不可再用 `slots[idx.index()]` 位置下标（须按 `get_slot` 名查/存 idx）。
+                // Slot identities index creation-order storage.
                 // TS:201
                 // TS:202 扩容（新槽 `_displayFrames` 为空 → 0→N）
                 armature.slots[slot_idx.index()].set_display_frame_count(display_datas.len());
@@ -1703,7 +1688,7 @@ impl BaseFactory {
                     // TS:205（displayData 可为 null → Slot 内部从 defaultSkin 回填，
                     // Slot.ts:825-833）
                     armature.slots[slot_idx.index()]
-                        .replace_raw_display_data(display_data.clone(), index);
+                        .replace_shared_raw_display(display_data.clone(), index);
 
                     if let Some(display_data) = display_data {
                         // ---- TS:207-211 贴图（双通道的“显式通道”）----
@@ -1739,13 +1724,12 @@ impl BaseFactory {
                         // Slot.ts:412；见 `_get_texture_data` 文档）。
                         match resolved {
                             Some((texture_data, atlas_scale, atlas)) => {
-                                armature.slots[slot_idx.index()]
-                                    .replace_texture_data_with_atlas_ref(
-                                        Some(texture_data),
-                                        atlas_scale,
-                                        Some(atlas),
-                                        index,
-                                    );
+                                armature.slots[slot_idx.index()].replace_shared_texture(
+                                    Some(texture_data),
+                                    atlas_scale,
+                                    Some(atlas),
+                                    index,
+                                );
                             }
                             None => {
                                 armature.slots[slot_idx.index()].replace_texture_data(None, index)

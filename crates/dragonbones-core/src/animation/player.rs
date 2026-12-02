@@ -22,6 +22,7 @@ pub(crate) struct AnimationUpdateCtx<'a> {
     pub armature_data: &'a ArmatureData,
     pub bones: &'a mut [Bone],
     pub slots: &'a mut [Slot],
+    pub draw_order: &'a [crate::armature::SlotIdx],
     pub constraints: &'a mut [Constraint],
     pub actions: &'a mut Vec<EventObject>,
     pub cache_frame_index: &'a mut i32,
@@ -55,31 +56,12 @@ impl AnimationUpdateCtx<'_> {
         if !*self.z_order_dirty && is_original {
             return;
         }
-        let sorted_slot_names = &self.armature_data.sorted_slots;
-        for index in 0..sorted_slot_names.len() {
-            let slot_index = if let Some(indices) = slot_indices {
-                let Some(slot_index) = offset.checked_add(index).and_then(|i| indices.get(i))
-                else {
-                    continue;
-                };
-                *slot_index
-            } else {
-                index as i32
-            };
-            let Ok(slot_index) = usize::try_from(slot_index) else {
-                continue;
-            };
-            let Some(slot_name) = sorted_slot_names.get(slot_index) else {
-                continue;
-            };
-            if let Some(slot) = self
-                .slots
-                .iter_mut()
-                .find(|slot| slot.slot_name == *slot_name)
-            {
-                slot.set_z_order(index as i32);
-            }
-        }
+        crate::armature::slot::apply_z_order(
+            self.slots,
+            &self.armature_data.sorted_slots,
+            slot_indices,
+            offset,
+        );
         *self.slots_dirty = true;
         *self.z_order_dirty = !is_original;
     }
@@ -1564,6 +1546,7 @@ mod tests {
             armature_idx: ArmatureIdx(0),
             armature_data,
             bones: &mut bones,
+            draw_order: &[],
             slots: &mut slots,
             constraints: &mut constraints,
             actions: &mut actions,
@@ -1916,6 +1899,7 @@ mod tests {
                 armature_idx: ArmatureIdx(0),
                 armature_data: host,
                 bones: &mut bones,
+                draw_order: &[],
                 slots: &mut slots,
                 constraints: &mut constraints,
                 actions: &mut actions,
@@ -2069,6 +2053,7 @@ mod tests {
                 armature_idx: ArmatureIdx(0),
                 armature_data: host,
                 bones: &mut bones,
+                draw_order: &[],
                 slots: &mut slots,
                 constraints: &mut constraints,
                 actions: &mut actions,
@@ -2138,6 +2123,7 @@ mod tests {
                 armature_idx: ArmatureIdx(0),
                 armature_data: &armature_data,
                 bones: &mut bones,
+                draw_order: &[],
                 slots: &mut slots,
                 constraints: &mut constraints,
                 actions: &mut actions,
@@ -2264,6 +2250,7 @@ mod tests {
                 armature_idx: ArmatureIdx(0),
                 armature_data: host,
                 bones: &mut bones,
+                draw_order: &[],
                 slots: &mut slots,
                 constraints: &mut constraints,
                 actions: &mut actions,

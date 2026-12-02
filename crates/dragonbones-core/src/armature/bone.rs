@@ -57,7 +57,7 @@ pub enum BoneRuntime {
     #[default]
     Bone,
     /// `Surface`（Surface.ts:27）——载荷字段见 `surface.rs::SurfaceState`。
-    Surface(SurfaceState),
+    Surface(Box<SurfaceState>),
 }
 
 /// 对齐 `Bone extends TransformObject`（Bone.ts:43）。
@@ -237,9 +237,9 @@ impl Bone {
                 // TS:449-467 网格常量与缓冲、TS:469-475 `_bone`（宿主骨）解析，
                 // 一并收进 SurfaceState::init（surface.rs）。
                 let host = self.resolve_surface_host(existing_bones); // TS:469-475
-                self.runtime = BoneRuntime::Surface(SurfaceState::init(
+                self.runtime = BoneRuntime::Surface(Box::new(SurfaceState::init(
                     *segment_x, *segment_y, geometry, host,
-                ));
+                )));
             }
         }
     }

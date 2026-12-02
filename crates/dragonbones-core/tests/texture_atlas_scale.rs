@@ -91,7 +91,7 @@ fn build_with_two_atlases() -> (BaseFactory, String, i32, ArmatureIdx) {
             let Some(Some(display)) = displays.get_mut(index as usize) else {
                 continue;
             };
-            if let DisplayKind::Image { pivot, .. } = &mut display.kind {
+            if let DisplayKind::Image { pivot, .. } = &mut Arc::make_mut(display).kind {
                 *pivot = PIVOT;
                 chosen = Some((name, index));
                 break;

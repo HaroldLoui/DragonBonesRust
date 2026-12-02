@@ -647,17 +647,20 @@ fn inject_child_with_walk_animation(factory: &mut BaseFactory) {
         found.expect("可注入子骨架显示的槽")
     };
     let displays = skin.displays.get_mut(&slot_name).expect("slot displays");
-    displays[display_index] = Some(DisplayData {
-        name: CHILD_ARMATURE.to_owned(),
-        path: CHILD_ARMATURE.to_owned(),
-        transform: Transform::default(),
-        parent: skin_name,
-        kind: DisplayKind::Armature {
-            inherit_animation: true,
-            actions: Vec::<ActionData>::new(),
-            armature: Some(CHILD_ARMATURE.to_owned()),
-        },
-    });
+    displays[display_index] = Some(
+        DisplayData {
+            name: CHILD_ARMATURE.to_owned(),
+            path: CHILD_ARMATURE.to_owned(),
+            transform: Transform::default(),
+            parent: skin_name,
+            kind: DisplayKind::Armature {
+                inherit_animation: true,
+                actions: Vec::<ActionData>::new(),
+                armature: Some(CHILD_ARMATURE.to_owned()),
+            },
+        }
+        .into(),
+    );
 }
 
 fn find_child_slot(factory: &BaseFactory, parent: ArmatureIdx) -> (ArmatureIdx, SlotIdx) {

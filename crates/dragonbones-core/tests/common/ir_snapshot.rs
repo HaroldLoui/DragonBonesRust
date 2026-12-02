@@ -311,7 +311,7 @@ pub fn snapshot_structure(data: &DragonBonesData) -> Value {
             for (slot_name, displays) in &skin.displays {
                 let arr: Vec<Value> = displays
                     .iter()
-                    .map(|d| d.as_ref().map_or(Value::Null, display_value))
+                    .map(|d| d.as_deref().map_or(Value::Null, display_value))
                     .collect();
                 slot_displays.insert(slot_name.clone(), Value::Array(arr));
             }

@@ -473,7 +473,8 @@ fn replacing_slot_texture_data_rebuilds_the_mesh_in_the_same_frame() {
             .expect("slot");
         let mut texture = slot.display_frames[frame_index]
             .texture_data
-            .clone()
+            .as_deref()
+            .cloned()
             .expect("texture data");
         texture.region.x += 3.0;
         texture.region.width = (texture.region.width - 2.0).max(1.0);

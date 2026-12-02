@@ -56,16 +56,18 @@ fn lock_update_blocks_advance_and_z_index_sorts_slots() {
     armature.z_index_dirty = true;
     factory.advance_time(1.0 / 24.0);
     let armature = factory.armature(idx);
+    assert_eq!(armature.slots[first.index()].idx, first);
+    assert_eq!(armature.slots[second.index()].idx, second);
     let first_pos = armature
-        .slots
-        .iter()
+        .get_slots()
         .position(|slot| slot.idx == first)
         .unwrap();
     let second_pos = armature
-        .slots
-        .iter()
+        .get_slots()
         .position(|slot| slot.idx == second)
         .unwrap();
+    assert_eq!(armature.slots[first.index()].draw_rank, first_pos);
+    assert_eq!(armature.slots[second.index()].draw_rank, second_pos);
     assert!(second_pos < first_pos, "zIndex 小的槽应排在前面");
 }
 

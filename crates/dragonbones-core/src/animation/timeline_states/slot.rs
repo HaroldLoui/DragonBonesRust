@@ -25,7 +25,7 @@ pub(crate) fn update_direct(
     let TimelineTarget::Slot(target) = timeline.target else {
         return;
     };
-    let Some(slot) = context.slots.iter_mut().find(|slot| slot.idx == target) else {
+    let Some(slot) = context.slots.get_mut(target.index()) else {
         return;
     };
 
@@ -126,7 +126,7 @@ pub(crate) fn blend(
     let TimelineTarget::Slot(target) = timeline.target else {
         return;
     };
-    let Some(slot) = context.slots.iter_mut().find(|slot| slot.idx == target) else {
+    let Some(slot) = context.slots.get_mut(target.index()) else {
         return;
     };
     let mut deform_dirty = false;

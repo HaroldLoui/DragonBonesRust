@@ -189,17 +189,20 @@ fn inject_child_armature(factory: &mut BaseFactory) {
         })
         .expect("找不到可注入子骨架显示的槽");
     let frame_index = usize::try_from(display_index).expect("display_index >= 0");
-    skin.displays.get_mut(&slot_name).expect("slot displays")[frame_index] = Some(DisplayData {
-        name: CHILD_ARMATURE.into(),
-        path: CHILD_ARMATURE.into(),
-        transform: Transform::default(),
-        parent: skin_name,
-        kind: DisplayKind::Armature {
-            inherit_animation: true,
-            actions: Vec::new(),
-            armature: Some(CHILD_ARMATURE.into()),
-        },
-    });
+    skin.displays.get_mut(&slot_name).expect("slot displays")[frame_index] = Some(
+        DisplayData {
+            name: CHILD_ARMATURE.into(),
+            path: CHILD_ARMATURE.into(),
+            transform: Transform::default(),
+            parent: skin_name,
+            kind: DisplayKind::Armature {
+                inherit_animation: true,
+                actions: Vec::new(),
+                armature: Some(CHILD_ARMATURE.into()),
+            },
+        }
+        .into(),
+    );
 }
 
 fn table_rate(armature: &dragonbones_core::armature::Armature) -> f64 {

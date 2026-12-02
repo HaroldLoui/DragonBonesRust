@@ -202,7 +202,6 @@ fn run_animation_golden(golden_path: &Path) {
                 .unwrap_or_else(|| panic!("{golden_name}: missing slot {name}"));
             let slot = armature
                 .get_slots()
-                .iter()
                 .find(|slot| slot.idx == idx)
                 .expect("stable slot id");
             let color = &slot.color_transform;
@@ -247,7 +246,6 @@ fn run_animation_golden(golden_path: &Path) {
     );
     let got_slot_names: Vec<_> = armature
         .get_slots()
-        .iter()
         .map(|slot| slot.slot_name.clone())
         .collect();
     assert_eq!(

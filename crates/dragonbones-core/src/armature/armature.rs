@@ -24,6 +24,68 @@ use serde_json::Value;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+/// Dense creation-order storage and a permutation for ordered traversal.
+/// Insert through `push` or `Armature::add_slot` so both stay in sync.
+#[derive(Default)]
+pub struct SlotStorage {
+    entries: Vec<Slot>,
+    draw_order: Vec<SlotIdx>,
+}
+
+impl SlotStorage {
+    pub fn first_mut(&mut self) -> Option<&mut Slot> {
+        self.entries.first_mut()
+    }
+
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut Slot> {
+        self.entries.get_mut(index)
+    }
+
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, Slot> {
+        self.entries.iter_mut()
+    }
+
+    pub fn push(&mut self, mut slot: Slot) {
+        slot.idx = SlotIdx(self.entries.len() as u32);
+        slot.draw_rank = self.entries.len();
+        self.draw_order.push(slot.idx);
+        self.entries.push(slot);
+    }
+
+    pub fn clear(&mut self) {
+        self.draw_order.clear();
+        self.entries.clear();
+    }
+}
+
+impl std::ops::Deref for SlotStorage {
+    type Target = [Slot];
+    fn deref(&self) -> &[Slot] {
+        &self.entries
+    }
+}
+
+impl std::ops::Index<usize> for SlotStorage {
+    type Output = Slot;
+    fn index(&self, index: usize) -> &Slot {
+        &self.entries[index]
+    }
+}
+
+impl std::ops::IndexMut<usize> for SlotStorage {
+    fn index_mut(&mut self, index: usize) -> &mut Slot {
+        &mut self.entries[index]
+    }
+}
+
+impl<'a> IntoIterator for &'a SlotStorage {
+    type Item = &'a Slot;
+    type IntoIter = std::slice::Iter<'a, Slot>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
 /// 对齐 `Armature`（Armature.ts:42）。
 ///
 /// 字段默认值逐行对齐 `_onClear`（Armature.ts:122-181，见各字段注释）。
@@ -73,9 +135,9 @@ pub struct Armature {
     pub global_alpha: f64,
     /// 对齐 `_bones`（Armature.ts:93）——创建序 = `sortedBones` 拓扑序（F3.2）。
     pub bones: Vec<Bone>,
-    /// 对齐 `_slots`（Armature.ts:94）——初始 = `sortedSlots` 序，`advanceTime` 里按
-    /// `zIndex*1000+zOrder` 稳定排序（F3.10）。
-    pub slots: Vec<Slot>,
+    /// Slots in permanent creation order. Use `get_slots()` for draw order
+    /// and `add_slot()` to register a new slot.
+    pub slots: SlotStorage,
     /// 对齐 `_constraints`（Armature.ts:98）——阶段 3 收口（F3.1 已证伪「无约束」）：
     /// 龙/Rooster×3 共 4 个 IK 经 `_build_constraints` 登记；Path 素材 0 个。
     pub constraints: Vec<Constraint>,
@@ -130,17 +192,17 @@ impl Armature {
             cache_frame_index: -1,   // :165
             runtime_cache_frame_rate: 0.0,
             frame_cache: FrameCache::default(),
-            alpha: 1.0,                  // :166
-            global_alpha: 1.0,           // :167
-            bones: Vec::new(),           // :168
-            slots: Vec::new(),           // :169
-            constraints: Vec::new(),     // :170
-            actions: Vec::new(),         // :171
-            animation: Animation::new(), // :173
-            proxy,                       // :174
-            display,                     // :175
-            parent: None,                // :180
-            clock: None,                 // :116
+            alpha: 1.0,                    // :166
+            global_alpha: 1.0,             // :167
+            bones: Vec::new(),             // :168
+            slots: SlotStorage::default(), // :169
+            constraints: Vec::new(),       // :170
+            actions: Vec::new(),           // :171
+            animation: Animation::new(),   // :173
+            proxy,                         // :174
+            display,                       // :175
+            parent: None,                  // :180
+            clock: None,                   // :116
         };
         armature.proxy.db_init(idx); // Armature.ts:288
         armature.animation.init(
@@ -246,7 +308,7 @@ impl Armature {
     /// 对齐 `Armature.getSlot(name)`（Armature.ts:631-639，线性按名找）。
     ///
     /// 返回**创建序身份** `slot.idx`（TS 返回 Slot 对象本身）——不可返回数组位置：
-    /// 槽排序（`advance_time` ③）后位置 ≠ 身份（见该处 `SlotIdx` 语义注）。
+    /// 此索引在 z-order 变化后仍可直接访问 slots。
     #[must_use]
     pub fn get_slot(&self, slot_name: &str) -> Option<SlotIdx> {
         self.slots
@@ -262,9 +324,11 @@ impl Armature {
     }
 
     /// 对齐 `Armature.getSlots()`（Armature.ts:692）。
-    #[must_use]
-    pub fn get_slots(&self) -> &[Slot] {
-        &self.slots
+    pub fn get_slots(&self) -> impl DoubleEndedIterator<Item = &Slot> + ExactSizeIterator {
+        self.slots
+            .draw_order
+            .iter()
+            .map(|id| &self.slots[id.index()])
     }
 
     /// 对齐 `Armature._bufferAction(action, append)`（Armature.ts:235-242）。
@@ -360,38 +424,16 @@ impl Armature {
     /// `slot_indices == None` restores model order; otherwise indices are read
     /// from the Step frame slice starting at `offset`.
     pub fn sort_z_order(&mut self, slot_indices: Option<&[i32]>, offset: usize) {
-        let sorted_slot_names = self.armature_data().sorted_slots.clone();
         let is_original = slot_indices.is_none();
         if !self.z_order_dirty && is_original {
             return;
         }
-
-        let slot_count = sorted_slot_names.len();
-        for i in 0..slot_count {
-            let slot_index = if let Some(indices) = slot_indices {
-                let Some(index) = offset.checked_add(i).and_then(|index| indices.get(index)) else {
-                    continue;
-                };
-                *index
-            } else {
-                i as i32
-            };
-            let Ok(slot_data_index) = usize::try_from(slot_index) else {
-                continue;
-            };
-            if slot_data_index >= slot_count {
-                continue;
-            }
-            let slot_name = &sorted_slot_names[slot_data_index];
-            if let Some(slot) = self
-                .slots
-                .iter_mut()
-                .find(|slot| slot.slot_name == *slot_name)
-            {
-                slot.set_z_order(i as i32);
-            }
-        }
-
+        crate::armature::slot::apply_z_order(
+            &mut self.slots.entries,
+            &self.data.armatures[&self.armature_name].sorted_slots,
+            slot_indices,
+            offset,
+        );
         self.slots_dirty = true;
         self.z_order_dirty = !is_original;
     }
@@ -399,10 +441,12 @@ impl Armature {
     fn process_child_animation_requests(
         animation: &mut Animation,
         slots: &[Slot],
+        draw_order: &[SlotIdx],
         world: &mut RuntimeCtx<'_>,
     ) {
         for animation_name in animation.take_child_animation_requests() {
-            for slot in slots {
+            for id in draw_order {
+                let slot = &slots[id.index()];
                 let Some(child_idx) = slot.child_armature else {
                     continue;
                 };
@@ -479,7 +523,11 @@ impl Armature {
             cache_frame_index,
             frame_cache,
             bones,
-            slots,
+            slots:
+                SlotStorage {
+                    entries: slots,
+                    draw_order,
+                },
             constraints,
             actions,
             animation,
@@ -498,6 +546,7 @@ impl Armature {
                 armature_idx,
                 armature_data,
                 bones,
+                draw_order,
                 slots,
                 constraints,
                 actions,
@@ -530,40 +579,25 @@ impl Armature {
                 world.buffer_event(event_object);
             }
         }
-        Self::process_child_animation_requests(animation, slots, world);
+        Self::process_child_animation_requests(animation, slots, draw_order, world);
 
         // ---- ③ 排序插槽（:315-326）----
         if *slots_dirty || *z_index_dirty {
-            // :316 比较器 `_onSortSlots`（Armature.ts:46-48）：`a._zIndex*1000+a._zOrder >
-            // b.… ? 1 : -1`——**永不返回 0** 的不一致比较器：等键时返回 -1 而非 0。
-            // ES2019 稳定排序的规格保证只覆盖 `compare == 0` 的情形，这里不适用；实测
-            //（node，n=5/100/5000 全等键复现）V8 对**等键组实际逆序**。
-            // 偏差 D-4.29（记 model_mapping）：Rust 保留**稳定** `sort_by_key`（等键保持
-            // 原序）。官方公开路径等键**不可达** → 两侧零行为差：z_order 恒唯一
-            //（parser 按槽序 0..n-1，object_data_parser.rs:579-583；本分支 `:318-322`
-            // `_setZOrder` 回写 0..n-1；ZOrder 时间轴按 data 序经 `_sortZOrder` 重发，
-            // TimelineState.ts:278）。
-            // timeline golden 接入后，对 `_sortZOrder` 越界 continue（Armature.ts:192-194）**复核**
-            // ——跳过越界下标会让个别槽保留旧 zOrder，可能与新写回的序号撞键。
-            // ★ 同处登记 `SlotIdx` 语义：`Slot.idx` = **创建序身份**（`Slot::init` 预置），
-            // 本次重排后数组位置会变、身份不可变（官方对象引用语义）——**任何**重排后
-            // 不可把 `SlotIdx` 当位置下标；位置访问必须按 `slot.idx` 扫描（下方 ④ alpha
-            // 传播 / ⑦ action 队列即两处按此实现，`get_slot` 同返身份）。build 期
-            // `slots[idx]` 因恒创建序而安全（factory 装配段）。
-            // D-4.35 关闭：zIndex 为 f64；稳定排序 + 数值键保持等键原序（D-4.29）。
-            slots.sort_by(|a, b| {
-                let key = |slot: &Slot| slot.z_index * 1000.0 + f64::from(slot.z_order);
-                key(a).partial_cmp(&key(b)).unwrap_or(Ordering::Equal)
+            // Stable ties retain the previous draw order (D-4.29).
+            draw_order.sort_by(|a, b| {
+                let key = |id: SlotIdx| {
+                    let slot = &slots[id.index()];
+                    slot.z_index * 1000.0 + f64::from(slot.z_order)
+                };
+                key(*a).partial_cmp(&key(*b)).unwrap_or(Ordering::Equal)
             });
-
-            if *z_index_dirty {
-                // :318-322 zIndex 变化 → 重发 zOrder 序号（`set_z_order` 会置各槽
-                // `z_order_dirty`，本帧随后的 slots.update 刷给引擎）
-                for (i, slot) in slots.iter_mut().enumerate() {
-                    slot.set_z_order(i as i32); // :320
+            for (rank, id) in draw_order.iter().enumerate() {
+                let slot = &mut slots[id.index()];
+                slot.draw_rank = rank;
+                if *z_index_dirty {
+                    slot.set_z_order(rank as i32);
                 }
             }
-
             *slots_dirty = false; // :324
             *z_index_dirty = false; // :325
         }
@@ -572,14 +606,10 @@ impl Armature {
         if *alpha_dirty {
             *alpha_dirty = false; // :329
             // :330 子骨架继承**父插槽**的 globalAlpha（不是父骨架，笔记 B3.6）；
-            // D-3.2 索引解环——`s` 是创建序身份（SlotIdx）→ 按 `slot.idx` 扫描
-            //（见 ③ 处 `SlotIdx` 语义注），不可用 `slots[s.index()]` 位置取；
-            // 找不到防御 1.0（父插槽不在 arena / 身份失配），等价于 TS「无父」路径
-            //（TS `_parent` 恒非 null，Rust 侧为防御）。
             let parent_slot_alpha = match *parent {
                 Some((p, s)) => world
                     .armature(p)
-                    .and_then(|a| a.slots.iter().find(|s2| s2.idx == s))
+                    .and_then(|a| a.slots.get(s.index()))
                     .map_or(1.0, |slot| slot.global_alpha),
                 None => 1.0,
             };
@@ -600,7 +630,8 @@ impl Armature {
 
             // :336-338 插槽 alpha——父骨不可变借用（⑥ 的可变更新在后面分两阶段，
             // bones/slots 字段分离无冲突）
-            for slot in slots.iter_mut() {
+            for id in draw_order.iter() {
+                let slot = &mut slots[id.index()];
                 let parent_bone = bones
                     .get(slot.parent.index())
                     .expect("slot parent bone missing (F3.2 / Slot.ts:662 Never branch)");
@@ -648,7 +679,8 @@ impl Armature {
             }
 
             // :347-349 插槽——父骨随槽变化 → 每槽构造一次 SlotUpdateCtx
-            for slot in slots.iter_mut() {
+            for id in draw_order.iter() {
+                let slot = &mut slots[id.index()];
                 let mut slot_ctx = SlotUpdateCtx {
                     parent: bones
                         .get(slot.parent.index())
@@ -677,10 +709,8 @@ impl Armature {
                     if action_data.action_type == ActionType::Play {
                         if let Some(slot_idx) = action.slot {
                             // :357-361 动作挂在插槽 → 播该槽的子骨架
-                            //（slot_idx = 创建序身份 → 按 `slot.idx` 扫描，见 ③ 语义注）
                             if let Some(child_idx) = slots
-                                .iter()
-                                .find(|s2| s2.idx == slot_idx)
+                                .get(slot_idx.index())
                                 .and_then(|slot| slot.child_armature)
                                 && let Some(child_armature) = world.armature_mut(child_idx)
                             {
@@ -689,7 +719,8 @@ impl Armature {
                             }
                         } else if let Some(bone_idx) = action.bone {
                             // :363-372 挂在骨骼 → 该骨名下所有槽的子骨架
-                            for slot in slots.iter() {
+                            for id in draw_order.iter() {
+                                let slot = &slots[id.index()];
                                 if slot.parent == bone_idx
                                     && let Some(child_idx) = slot.child_armature
                                     && let Some(child_armature) = world.armature_mut(child_idx)
@@ -708,7 +739,7 @@ impl Armature {
             }
             actions.clear(); // :382 `actions.length = 0`
         }
-        Self::process_child_animation_requests(animation, slots, world);
+        Self::process_child_animation_requests(animation, slots, draw_order, world);
 
         // ---- ⑧ 解锁 + 通知代理（:385-386）----
         *lock_update = false; // :385
@@ -772,8 +803,8 @@ impl Armature {
             bone.on_clear(); // :127-129 `bone.returnToPool()`
         }
 
-        for slot in self.slots.iter_mut() {
-            slot.on_clear(); // :131-133 `slot.returnToPool()`（含显示对象销毁分发）
+        for id in &self.slots.draw_order {
+            self.slots.entries[id.index()].on_clear(); // :131-133 `slot.returnToPool()`（含显示对象销毁分发）
         }
 
         // :135-137 `constraint.returnToPool()`——Rust 无池：Constraint 随 clear drop
@@ -833,8 +864,17 @@ impl Armature {
     ///（TS 返回 Slot，Rust 阶段 3 签名保持不变）。
     #[must_use]
     pub fn contains_point(&mut self, x: f64, y: f64) -> bool {
-        let Self { bones, slots, .. } = self;
-        for slot in slots {
+        let Self {
+            bones,
+            slots:
+                SlotStorage {
+                    entries: slots,
+                    draw_order,
+                },
+            ..
+        } = self;
+        for id in draw_order.iter() {
+            let slot = &mut slots[id.index()];
             let Some(parent) = bones.get(slot.parent.index()) else {
                 continue;
             };
@@ -882,8 +922,17 @@ impl Armature {
         let mut int_slot_a: Option<usize> = None;
         let mut int_slot_b: Option<usize> = None;
 
-        let Self { bones, slots, .. } = self;
-        for (i, slot) in slots.iter_mut().enumerate() {
+        let Self {
+            bones,
+            slots:
+                SlotStorage {
+                    entries: slots,
+                    draw_order,
+                },
+            ..
+        } = self;
+        for (i, id) in draw_order.iter().enumerate() {
+            let slot = &mut slots[id.index()];
             let Some(parent) = bones.get(slot.parent.index()) else {
                 continue;
             };

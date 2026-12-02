@@ -97,6 +97,8 @@ tools/                 # JS 参考数据/黄金数据生成脚本
 
 ### `dragonbones-core`
 
+- `armature.slots[id.index()]` 按稳定的创建序身份访问；`armature.get_slots()` 返回按绘制顺序遍历的迭代器。需要反向遍历时使用 `.rev()`。
+- 实例共享皮肤显示、图集纹理、权重和包围盒数据。换装可继续使用接收自有值的 `replace_*` API；直接编辑共享的素材字段时使用 `Arc::make_mut`。
 - 纯 Rust，不依赖 Bevy；所有运行时变换、动画和约束计算保持 `f64`。
 - `geom`：`Matrix` / `Transform` / `Point` / `Rectangle` / `ColorTransform`，包含 DragonBones 特有的 skew 语义。
 - `parser`：JSON 与 `.dbbin` 二进制解析。

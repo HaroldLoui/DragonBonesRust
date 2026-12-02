@@ -210,8 +210,7 @@ impl<'a> RuntimeCtx<'a> {
         }
         let Some(children) = self.armature(id).map(|armature| {
             armature
-                .slots
-                .iter()
+                .get_slots()
                 .filter_map(|slot| slot.child_armature)
                 .collect::<Vec<_>>()
         }) else {

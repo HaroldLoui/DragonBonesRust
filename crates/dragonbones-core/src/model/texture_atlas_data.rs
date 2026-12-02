@@ -3,6 +3,7 @@
 //! core 内图集只有单一实现，抽象类 `TextureAtlasData` / `TextureData` 落地为 struct。
 
 use indexmap::IndexMap;
+use std::sync::Arc;
 
 use crate::geom::rectangle::Rectangle;
 
@@ -15,7 +16,7 @@ pub struct TextureAtlasData {
     pub scale: f64,
     pub name: String,
     pub image_path: String,
-    pub textures: IndexMap<String, TextureData>,
+    pub textures: IndexMap<String, Arc<TextureData>>,
 }
 
 impl Default for TextureAtlasData {
@@ -41,13 +42,13 @@ impl TextureAtlasData {
         }
 
         value.parent.clone_from(&self.name);
-        self.textures.insert(value.name.clone(), value);
+        self.textures.insert(value.name.clone(), Arc::new(value));
     }
 
     /// 对齐 `TextureAtlasData.getTexture`。
     #[must_use]
     pub fn get_texture(&self, texture_name: &str) -> Option<&TextureData> {
-        self.textures.get(texture_name)
+        self.textures.get(texture_name).map(Arc::as_ref)
     }
 
     /// 对齐 `TextureAtlasData.copyFrom`。
@@ -59,12 +60,7 @@ impl TextureAtlasData {
         self.name.clone_from(&value.name);
         self.image_path.clone_from(&value.image_path);
 
-        self.textures.clear();
-        for (k, texture) in &value.textures {
-            let mut copy = TextureData::default();
-            copy.copy_from(texture);
-            self.textures.insert(k.clone(), copy);
-        }
+        self.textures.clone_from(&value.textures);
     }
 }
 

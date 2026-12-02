@@ -42,8 +42,8 @@ pub(crate) fn update_groups(
 
     for group in TIMELINE_GROUP_UPDATE_ORDER {
         let timelines = state.timeline_group_mut(group);
-        let mut previous_bone_key: Option<BlendStateKey> = None;
-        let mut previous_bone_blend = false;
+        let mut previous_bone_key: Option<&BlendStateKey> = None;
+        let mut previous_bone_blend = (false, 0, 0.0);
 
         for timeline in timelines {
             if !update_bone_timeline && matches!(timeline.target, TimelineTarget::Bone(_)) {
@@ -62,25 +62,17 @@ pub(crate) fn update_groups(
 
             match group {
                 TimelineGroup::Bone => {
-                    let Some(key) = timeline.blend_key.clone() else {
+                    let Some(key) = timeline.blend_key.as_ref() else {
                         continue;
                     };
-                    let (blend, dirty, blend_weight) = if previous_bone_key.as_ref() == Some(&key) {
-                        blend_states.get(&key).map_or((false, 0, 0.0), |value| {
-                            (previous_bone_blend, value.dirty, value.blend_weight)
-                        })
-                    } else {
-                        let blend_state = blend_states.entry(key.clone()).or_default();
-                        let blend = blend_state.update(layer, weight_result);
-                        let dirty = blend_state.dirty;
-                        let blend_weight = blend_state.blend_weight;
-                        if dirty == 1 {
+                    // Adjacent axes for one bone share a single layer update.
+                    if previous_bone_key != Some(key) {
+                        previous_bone_blend = update_blend(blend_states, key, layer, weight_result);
+                        if previous_bone_blend.1 == 1 {
                             reset_bone_target(timeline, context);
                         }
-                        previous_bone_key = Some(key);
-                        previous_bone_blend = blend;
-                        (blend, dirty, blend_weight)
-                    };
+                    }
+                    let (blend, dirty, blend_weight) = previous_bone_blend;
                     if blend {
                         super::bone::blend_transform(
                             timeline,
@@ -90,34 +82,27 @@ pub(crate) fn update_groups(
                             blend_dirty,
                         );
                     }
+                    previous_bone_key = timeline.blend_key.as_ref();
                 }
                 TimelineGroup::BoneBlend => {
-                    let Some(key) = timeline.blend_key.clone() else {
+                    let Some(key) = timeline.blend_key.as_ref() else {
                         continue;
                     };
-                    let blend_state = blend_states.entry(key).or_default();
-                    if blend_state.update(layer, weight_result) {
-                        let dirty = blend_state.dirty;
-                        super::bone::blend_auxiliary(
-                            timeline,
-                            context,
-                            blend_state.blend_weight,
-                            dirty,
-                            blend_dirty,
-                        );
+                    let (blend, dirty, weight) =
+                        update_blend(blend_states, key, layer, weight_result);
+                    if blend {
+                        super::bone::blend_auxiliary(timeline, context, weight, dirty, blend_dirty);
                     }
                 }
                 TimelineGroup::Slot if display_control => {
                     let allowed = match timeline.target {
-                        TimelineTarget::Slot(target) => context
-                            .slots
-                            .iter()
-                            .find(|slot| slot.idx == target)
-                            .is_some_and(|slot| {
+                        TimelineTarget::Slot(target) => {
+                            context.slots.get(target.index()).is_some_and(|slot| {
                                 slot.display_controller.as_ref().is_none_or(|controller| {
                                     controller == &state_name || controller == &state_group
                                 })
-                            }),
+                            })
+                        }
                         _ => false,
                     };
                     if allowed {
@@ -133,18 +118,13 @@ pub(crate) fn update_groups(
                 }
                 TimelineGroup::Slot => {}
                 TimelineGroup::SlotBlend if active => {
-                    let Some(key) = timeline.blend_key.clone() else {
+                    let Some(key) = timeline.blend_key.as_ref() else {
                         continue;
                     };
-                    let blend_state = blend_states.entry(key).or_default();
-                    if blend_state.update(layer, weight_result) {
-                        super::slot::blend(
-                            timeline,
-                            context,
-                            blend_state.blend_weight,
-                            blend_state.dirty,
-                            blend_dirty,
-                        );
+                    let (blend, dirty, weight) =
+                        update_blend(blend_states, key, layer, weight_result);
+                    if blend {
+                        super::slot::blend(timeline, context, weight, dirty, blend_dirty);
                     }
                 }
                 TimelineGroup::SlotBlend => {}
@@ -164,6 +144,20 @@ pub(crate) fn update_groups(
         state.name = state_name;
         state.group = state_group;
     }
+}
+
+// Timelines already own the key. Only a newly inserted entry needs its own Arc.
+fn update_blend(
+    states: &mut BlendStates,
+    key: &BlendStateKey,
+    layer: i32,
+    weight: f64,
+) -> (bool, u32, f64) {
+    let state = match states.get_mut(key) {
+        Some(state) => state,
+        None => states.entry(key.clone()).or_default(),
+    };
+    (state.update(layer, weight), state.dirty, state.blend_weight)
 }
 
 fn reset_bone_target(timeline: &TimelineInstance, context: &mut AnimationUpdateCtx<'_>) {

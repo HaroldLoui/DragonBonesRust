@@ -142,10 +142,10 @@ mod tests {
         let mut fixture = CtxFixture::new(ArmatureData::default());
         fixture.bones.push(Bone {
             idx: BoneIdx(0),
-            runtime: BoneRuntime::Surface(SurfaceState {
+            runtime: BoneRuntime::Surface(Box::new(SurfaceState {
                 deform_vertices: vec![0.0; 2],
                 ..SurfaceState::default()
-            }),
+            })),
             ..Bone::default()
         });
         fixture.with_context(|context| blend(&mut timeline, context, 1.0, 1, true));

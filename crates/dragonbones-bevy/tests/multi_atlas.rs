@@ -204,10 +204,7 @@ fn replace_atlas_command_refreshes_the_page_and_slot_image() {
     app.update();
 
     let mut replacement = atlas("page1", "t1");
-    replacement
-        .textures
-        .get_mut("t1")
-        .expect("texture")
+    std::sync::Arc::make_mut(replacement.textures.get_mut("t1").expect("texture"))
         .region
         .x = 8.0;
     let replacement = app

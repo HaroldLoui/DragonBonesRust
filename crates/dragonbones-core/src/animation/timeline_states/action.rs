@@ -439,6 +439,7 @@ mod tests {
             armature_idx: ArmatureIdx(0),
             armature_data: host,
             bones: &mut bones,
+            draw_order: &[],
             slots: &mut slots,
             constraints: &mut constraints,
             actions: &mut actions,

@@ -202,7 +202,7 @@ fn default_skin_display(
                 .and_then(|name| armature.get_skin(name))
         })
         .and_then(|skin| skin.get_displays(slot_name))
-        .and_then(|displays| displays.get(index).cloned().flatten())
+        .and_then(|displays| displays.get(index)?.as_deref().cloned())
 }
 
 /// `replace_raw_display_data`：负索引解析、defaultSkin 回填（Slot.ts:825-833）、
@@ -427,7 +427,8 @@ fn replace_display_refreshes_texture_data() {
     let slot_idx = body_front_slot(&factory, armature).idx;
     let display = body_front_slot(&factory, armature).display_frames[1]
         .raw_display_data
-        .clone()
+        .as_deref()
+        .cloned()
         .expect("frame 1 raw display");
     assert_eq!(
         body_front_slot(&factory, armature)
@@ -484,7 +485,8 @@ fn replace_skin_refreshes_texture_data() {
     let (mut factory, armature) = build_wallnut();
     let display = body_front_slot(&factory, armature).display_frames[1]
         .raw_display_data
-        .clone()
+        .as_deref()
+        .cloned()
         .expect("frame 1 raw display");
 
     let mut skin = dragonbones_core::model::SkinData {
@@ -501,4 +503,46 @@ fn replace_skin_refreshes_texture_data() {
         Some("front3"),
         "replace_skin must resolve textures for the new skin displays"
     );
+}
+
+#[test]
+fn instances_share_authored_display_and_texture_until_replaced() {
+    use std::sync::Arc;
+
+    let (mut factory, first) = build_wallnut();
+    let second = factory
+        .build_armature(
+            "Wall-nut",
+            "Wallnut",
+            "",
+            "Wallnut",
+            Box::new(NullArmatureProxy::new()),
+        )
+        .unwrap();
+    let frame = |id| &body_front_slot(&factory, id).display_frames[0];
+    let first_frame = frame(first);
+    let second_frame = frame(second);
+    assert!(Arc::ptr_eq(
+        first_frame.raw_display_data.as_ref().unwrap(),
+        second_frame.raw_display_data.as_ref().unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        first_frame.texture_data.as_ref().unwrap(),
+        second_frame.texture_data.as_ref().unwrap()
+    ));
+    let original = Arc::clone(second_frame.texture_data.as_ref().unwrap());
+    let mut changed = (*original).clone();
+    changed.region.x += 3.0;
+    let id = body_front_slot(&factory, first).idx;
+    factory.armature_mut(first).slots[id.index()].replace_texture_data(Some(changed), 0);
+    let untouched = body_front_slot(&factory, second).display_frames[0]
+        .texture_data
+        .as_ref()
+        .unwrap();
+    let replaced = body_front_slot(&factory, first).display_frames[0]
+        .texture_data
+        .as_ref()
+        .unwrap();
+    assert!(Arc::ptr_eq(untouched, &original));
+    assert_eq!(replaced.region.x, original.region.x + 3.0);
 }

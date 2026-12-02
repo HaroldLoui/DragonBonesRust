@@ -108,7 +108,8 @@ pub(crate) fn rebuild(
         );
     }
 
-    for slot in context.slots.iter_mut() {
+    for id in context.draw_order {
+        let slot = &mut context.slots[id.index()];
         let Some(parent_bone) = context.bones.get(slot.parent.index()) else {
             continue;
         };
@@ -460,7 +461,8 @@ fn refresh_targets(
             create_bone_axes(state, source, host_data, blend_states, animation_data, bone);
         }
     }
-    for slot in context.slots.iter_mut() {
+    for id in context.draw_order {
+        let slot = &mut context.slots[id.index()];
         if active_slots.contains(&slot.idx) && !slot_has_timeline(state, slot.idx) {
             create_slot_axes(state, source, host_data, blend_states, animation_data, slot);
         }
@@ -637,7 +639,7 @@ mod tests {
             slot_name: "slot".to_owned(),
             parent: BoneIdx(0),
             display_frames: vec![DisplayFrame {
-                raw_display_data: Some(display),
+                raw_display_data: Some(display.into()),
                 deform_vertices: vec![0.0; 4],
                 ..DisplayFrame::default()
             }],

@@ -372,7 +372,7 @@ impl ArmatureData {
         for skin in self.skins.values_mut() {
             for displays in skin.displays.values_mut() {
                 for display in displays.iter_mut().flatten() {
-                    display.set_root_info(root);
+                    Arc::make_mut(display).set_root_info(root);
                 }
             }
         }

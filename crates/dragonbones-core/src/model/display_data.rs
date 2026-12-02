@@ -18,7 +18,7 @@ pub struct GeometryData {
     pub inherit_deform: bool,
     pub offset: i32,
     pub root: Option<Arc<RootInfo>>,
-    pub weight: Option<Box<WeightData>>,
+    pub weight: Option<Arc<WeightData>>,
 }
 
 impl GeometryData {
@@ -92,7 +92,7 @@ pub enum DisplayKind {
     },
     /// `BoundingBoxDisplayData`。
     BoundingBox {
-        bounding_box: Option<Box<BoundingBoxData>>,
+        bounding_box: Option<Arc<BoundingBoxData>>,
     },
     /// `PathDisplayData`。
     Path {

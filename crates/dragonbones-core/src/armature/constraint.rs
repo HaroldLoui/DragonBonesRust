@@ -140,7 +140,7 @@ impl Constraint {
     /// 不改成 warn——TS 不静默）。回归测试见本模块 `tests`。
     ///
     /// `bone`（链骨）解析失败按 TS `getBone → null` 语义降级为单骨 IK（`None`）+ warn。
-    pub fn init(&mut self, data: &ConstraintData, bones: &mut [Bone], slots: &mut [Slot]) {
+    pub fn init(&mut self, data: &ConstraintData, bones: &mut [Bone], slots: &[Slot]) {
         if !self.name.is_empty() {
             return; // TS:186-188 已 init 直接返回
         }
@@ -586,9 +586,9 @@ mod tests {
     #[should_panic(expected = "target bone")]
     fn init_panics_on_missing_target_bone_like_ts_null_deref() {
         let mut bones = vec![bone("root")];
-        let mut slots = Vec::new();
+        let slots = Vec::new();
         let mut constraint = Constraint::default();
-        constraint.init(&ik_data("missing", "root", None), &mut bones, &mut slots);
+        constraint.init(&ik_data("missing", "root", None), &mut bones, &slots);
     }
 
     /// 缺 `root`：TS `this._root._hasConstraint = true`（Constraint.ts:203）对 null
@@ -597,9 +597,9 @@ mod tests {
     #[should_panic(expected = "root bone")]
     fn init_panics_on_missing_root_bone_like_ts_null_deref() {
         let mut bones = vec![bone("root")];
-        let mut slots = Vec::new();
+        let slots = Vec::new();
         let mut constraint = Constraint::default();
-        constraint.init(&ik_data("root", "missing", None), &mut bones, &mut slots);
+        constraint.init(&ik_data("root", "missing", None), &mut bones, &slots);
     }
 
     /// 缺 `bone`（链骨）：TS `getBone(...) === null` → `_bone = null` → 单骨
@@ -607,12 +607,12 @@ mod tests {
     #[test]
     fn missing_chain_bone_degrades_to_single_bone_ik() {
         let mut bones = vec![bone("root"), bone("target")];
-        let mut slots = Vec::new();
+        let slots = Vec::new();
         let mut constraint = Constraint::default();
         constraint.init(
             &ik_data("target", "root", Some("missing_chain")),
             &mut bones,
-            &mut slots,
+            &slots,
         );
         assert_eq!(constraint.bone, None);
         assert!(

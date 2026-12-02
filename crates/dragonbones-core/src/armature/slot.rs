@@ -136,11 +136,11 @@ impl SlotRenderAdapter for NullSlotAdapter {
 #[derive(Debug, Default)]
 pub struct DisplayFrame {
     /// 对齐 `rawDisplayData`（Slot.ts:32）。
-    pub raw_display_data: Option<DisplayData>,
+    pub raw_display_data: Option<Arc<DisplayData>>,
     /// 对齐 `displayData`（Slot.ts:33）。
-    pub display_data: Option<DisplayData>,
+    pub display_data: Option<Arc<DisplayData>>,
     /// 对齐 `textureData`（Slot.ts:34）。
-    pub texture_data: Option<TextureData>,
+    pub texture_data: Option<Arc<TextureData>>,
     /// 对齐 `display`（Slot.ts:35）——`None` = TS null；`Armature(idx)` = 子骨架。
     pub display: Option<DisplayHandle>,
     /// 对齐 `deformVertices`（Slot.ts:36，readonly number[]；`_onClear` `.length = 0`）。
@@ -220,13 +220,17 @@ impl DisplayFrame {
     /// 对齐 `DisplayFrame.getBoundingBox()`（Slot.ts:100-110）。
     #[must_use]
     pub fn get_bounding_box(&self) -> Option<&BoundingBoxData> {
+        self.shared_bounding_box().map(Arc::as_ref)
+    }
+
+    fn shared_bounding_box(&self) -> Option<&Arc<BoundingBoxData>> {
         // :101-103 displayData 是 BoundingBox → 直接返回它自己的 boundingBox；
         // 即使该值为 null（Rust `None`）也**就此返回**（TS 分支内即 return，
         // null 不落回 rawDisplayData）——勿回落 raw 段。
         if let Some(display_data) = &self.display_data
             && let DisplayKind::BoundingBox { bounding_box } = &display_data.kind
         {
-            return bounding_box.as_deref();
+            return bounding_box.as_ref();
         }
 
         // :105-108 displayData 非 BoundingBox 才回退 rawDisplayData（同理：raw 是
@@ -234,7 +238,7 @@ impl DisplayFrame {
         if let Some(raw_display_data) = &self.raw_display_data
             && let DisplayKind::BoundingBox { bounding_box } = &raw_display_data.kind
         {
-            return bounding_box.as_deref();
+            return bounding_box.as_ref();
         }
 
         None // :109
@@ -252,7 +256,7 @@ impl DisplayFrame {
     /// 不一致的场景，届时在工厂侧按 displayData 优先级覆写本字段）。
     #[must_use]
     pub fn get_texture_data(&self) -> Option<&TextureData> {
-        self.texture_data.as_ref()
+        self.texture_data.as_deref()
     }
 }
 /// `Slot.update` 的逐槽上下文（任务 6：Armature 侧循环每槽构造一次）。
@@ -299,6 +303,8 @@ pub struct Slot {
     pub base: TransformObject,
     /// 本骨架内插槽索引（init 预置 = 推入 `Armature.slots` 后的下标）。
     pub idx: SlotIdx,
+    /// Current position in the armature draw order.
+    pub draw_rank: usize,
     /// 插槽名（= `SlotData.name`，Slot.ts:1133-1135）。
     pub slot_name: String,
     /// 父骨索引（TS `_parent: Bone`，Slot.ts:656 按名解析，"Never;" null 分支不出现）。
@@ -366,9 +372,9 @@ pub struct Slot {
     /// `display_frames[display_frame]` 内 geometry 的值克隆（归属见 DisplayFrame 文档）。
     pub geometry_data: Option<GeometryData>,
     /// 对齐 `_boundingBoxData`（Slot.ts:246），`_onClear` = null（:322）。
-    pub bounding_box_data: Option<BoundingBoxData>,
+    pub bounding_box_data: Option<Arc<BoundingBoxData>>,
     /// 对齐 `_textureData`（Slot.ts:247），`_onClear` = null（:323）。
-    pub texture_data: Option<TextureData>,
+    pub texture_data: Option<Arc<TextureData>>,
     /// 适配层内容版本号（Rust 侧簿记，无 TS 对应物）：`_updateDisplayData`
     /// 检测到 display frame / geometry / texture 内容变化时自增。Bevy 适配层用
     /// 它判断 `replace_texture_data`/`replace_skin` 这类“不改 display 索引只改
@@ -418,8 +424,9 @@ impl Default for Slot {
     fn default() -> Self {
         Self {
             base: TransformObject::default(), // super._onClear()（TransformObject.ts:100-111）
-            idx: SlotIdx(0),                  // Rust 侧（init 预置）
-            slot_name: String::new(),         // :319 `_slotData = null`
+            draw_rank: 0,
+            idx: SlotIdx(0),          // Rust 侧（init 预置）
+            slot_name: String::new(), // :319 `_slotData = null`
             // :328 `_parent = null as any`——契约 `parent: BoneIdx` 非 Option（数据必有
             // 骨），未初始化槽在 init 时重写；0 占位无消费者（update 前必 init）。
             parent: BoneIdx(0),
@@ -465,6 +472,41 @@ impl Default for Slot {
         }
     }
 }
+/// Apply the model-space permutation. Factory-built slots follow model order;
+/// custom armatures can omit slots, in which case resolve the model name.
+pub(crate) fn apply_z_order(
+    slots: &mut [Slot],
+    names: &[String],
+    indices: Option<&[i32]>,
+    offset: usize,
+) {
+    for rank in 0..names.len() {
+        let model_index = if let Some(indices) = indices {
+            let Some(index) = offset
+                .checked_add(rank)
+                .and_then(|i| indices.get(i))
+                .and_then(|&i| usize::try_from(i).ok())
+            else {
+                continue;
+            };
+            index
+        } else {
+            rank
+        };
+        let Some(name) = names.get(model_index) else {
+            continue;
+        };
+        let index = if slots.get(model_index).is_some_and(|s| &s.slot_name == name) {
+            model_index
+        } else if let Some(index) = slots.iter().position(|s| &s.slot_name == name) {
+            index
+        } else {
+            continue;
+        };
+        slots[index].set_z_order(rank as i32);
+    }
+}
+
 impl Slot {
     /// Atlas page identity of the currently displayed texture, if the factory
     /// resolved it at build or through `replace_*`.
@@ -855,8 +897,8 @@ impl Slot {
         let prev_display_frame = self.display_frame;
         let prev_geometry_data = self.geometry_data.take();
         let prev_texture_data = self.texture_data.take();
-        let mut raw_display_data: Option<DisplayData> = None; // :387
-        let mut display_data: Option<DisplayData> = None; // :388
+        let mut raw_display_data: Option<Arc<DisplayData>> = None; // :387
+        let mut display_data: Option<Arc<DisplayData>> = None; // :388
 
         self.display_frame = None; // :390
         self.bounding_box_data = None; // :392（geometry/texture 已 take 为 None，:391/:393）
@@ -869,8 +911,8 @@ impl Slot {
             raw_display_data.clone_from(&frame.raw_display_data); // :397
             display_data.clone_from(&frame.display_data); // :398
             self.geometry_data = frame.get_geometry_data().cloned(); // :400
-            self.bounding_box_data = frame.get_bounding_box().cloned(); // :401
-            self.texture_data = frame.get_texture_data().cloned(); // :402
+            self.bounding_box_data = frame.shared_bounding_box().cloned(); // :401
+            self.texture_data = frame.texture_data.clone(); // :402
         }
 
         // :405-408 有 diff 才继续
@@ -901,7 +943,7 @@ impl Slot {
                 {
                     Some(display_data)
                 } else {
-                    raw_display_data.as_ref()
+                    raw_display_data.as_deref()
                 };
                 // :415-416 数据里的归一化 pivot
                 // TS 对非 Image 的 rawDisplayData 直接 `as ImageDisplayData` 取 `.pivot`，
@@ -939,7 +981,7 @@ impl Slot {
 
                 // :435-447 换皮 pivot 修正（TS 用对象身份比较 `imageDisplayData !==
                 // rawDisplayData`；Rust 两个本地引用即对象身份 → `ptr::eq` 恒等翻译）
-                if let Some(raw) = raw_display_data.as_ref()
+                if let Some(raw) = raw_display_data.as_deref()
                     && let Some(image) = image_display_data
                     && !std::ptr::eq(image, raw)
                 {
@@ -1332,6 +1374,14 @@ impl Slot {
     /// 注意 `:825-833` 的怪癖：传 `None`（TS null）时从 **defaultSkin** 回填
     /// `rawDisplayData`（`defaultSkin.getDisplays(slotData.name)[index]`）。
     pub fn replace_raw_display_data(&mut self, display_data: Option<DisplayData>, index: i32) {
+        self.replace_shared_raw_display(display_data.map(Arc::new), index);
+    }
+
+    pub(crate) fn replace_shared_raw_display(
+        &mut self,
+        display_data: Option<Arc<DisplayData>>,
+        index: i32,
+    ) {
         // :814-819 负索引 → 当前 displayIndex（再负则 0）；非负越界 → 静默 return
         let Some(index) = self.resolve_replace_index(index) else {
             return;
@@ -1381,6 +1431,14 @@ impl Slot {
 
     /// 对齐 `replaceDisplayData(displayData, index = -1)`（Slot.ts:843-859）。
     pub fn replace_display_data(&mut self, display_data: Option<DisplayData>, index: i32) {
+        self.replace_shared_display(display_data.map(Arc::new), index);
+    }
+
+    pub(crate) fn replace_shared_display(
+        &mut self,
+        display_data: Option<Arc<DisplayData>>,
+        index: i32,
+    ) {
         // :844-849
         let Some(index) = self.resolve_replace_index(index) else {
             return;
@@ -1418,8 +1476,8 @@ impl Slot {
             .display_frames
             .get_mut(index)
             .expect("displayFrames[index]（TS 越界同样崩溃，Slot.ts:871）");
-        if display_frame.texture_data != texture_data {
-            display_frame.texture_data = texture_data; // :873
+        if display_frame.texture_data.as_deref() != texture_data.as_ref() {
+            display_frame.texture_data = texture_data.map(Arc::new); // :873
             display_frame.texture_atlas_scale = None; // 外部路径无图集归属
             display_frame.texture_atlas = None;
             if index as i32 == self.display_index {
@@ -1449,6 +1507,16 @@ impl Slot {
     pub fn replace_texture_data_with_atlas_ref(
         &mut self,
         texture_data: Option<TextureData>,
+        atlas_scale: f64,
+        atlas: Option<TextureAtlasRef>,
+        index: i32,
+    ) {
+        self.replace_shared_texture(texture_data.map(Arc::new), atlas_scale, atlas, index);
+    }
+
+    pub(crate) fn replace_shared_texture(
+        &mut self,
+        texture_data: Option<Arc<TextureData>>,
         atlas_scale: f64,
         atlas: Option<TextureAtlasRef>,
         index: i32,

@@ -542,8 +542,8 @@ fn slot_display_switch_detaches_old_child_and_new_child_inherits_parent_clock() 
         if displays.len() < 2 {
             displays.resize(2, None);
         }
-        displays[0] = Some(child_display(CHILD_A, &skin_name));
-        displays[1] = Some(child_display(CHILD_B, &skin_name));
+        displays[0] = Some(child_display(CHILD_A, &skin_name).into());
+        displays[1] = Some(child_display(CHILD_B, &skin_name).into());
         (0, 1)
     };
 

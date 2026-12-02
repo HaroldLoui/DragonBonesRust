@@ -342,11 +342,7 @@ fn check_pose(name: &str) {
         &want_bone_names,
         &got_bone_names,
     );
-    let got_slot_names: Vec<String> = armature
-        .get_slots()
-        .iter()
-        .map(|s| s.slot_name.clone())
-        .collect();
+    let got_slot_names: Vec<String> = armature.get_slots().map(|s| s.slot_name.clone()).collect();
     diag.names(
         "meta.slotNames 与运行时 get_slots() 名序（F3.10 排序锚点）",
         &want_slot_names,
@@ -429,7 +425,7 @@ fn check_pose(name: &str) {
             continue;
         };
         // SlotIdx 是创建序身份，槽可能被排序重排 → 按身份扫描而非位置下标
-        let Some(slot) = armature.get_slots().iter().find(|s| s.idx == slot_idx) else {
+        let Some(slot) = armature.get_slots().find(|s| s.idx == slot_idx) else {
             diag.fail(format!(
                 "{name}: 槽 `{slot_name}` 按身份扫描未找到（get_slot 已返回 {slot_idx:?}）"
             ));
@@ -489,7 +485,7 @@ fn check_pose(name: &str) {
             ));
             continue;
         };
-        let Some(slot) = armature.get_slots().iter().find(|s| s.idx == slot_idx) else {
+        let Some(slot) = armature.get_slots().find(|s| s.idx == slot_idx) else {
             diag.fail(format!(
                 "{name}: geometry 槽 `{slot_name}` 按身份扫描未找到（get_slot 已返回 {slot_idx:?}）"
             ));

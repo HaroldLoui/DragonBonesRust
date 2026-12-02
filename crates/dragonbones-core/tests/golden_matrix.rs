@@ -492,7 +492,6 @@ fn compare_pose(
                 .unwrap_or_else(|| panic!("{case_name}: pose slot `{name}`"));
             let slot = armature
                 .get_slots()
-                .iter()
                 .find(|slot| slot.idx == slot_idx)
                 .expect("stable slot id");
             let color = &slot.color_transform;

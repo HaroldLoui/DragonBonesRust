@@ -44,12 +44,8 @@ pub struct ArmatureIdx(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BoneIdx(pub u32);
 
-/// 本骨架内插槽索引 = **创建序身份**（`Slot::init` 预置、永不改写）。
-///
-/// 对应官方的对象引用语义：槽排序重排（`advanceTime` ③）只动 `Vec` 位置、不动
-/// `Slot.idx`，因此**排序后不可拿它当下标**——位置访问必须按 `slot.idx` 扫描
-/// （build 期 slots 恒创建序，`slots[idx]` 才安全；语义详见 `armature.rs` 排序处
-/// D-4.29 注）。消费方：`Armature.parent` 回指、`EventObject.slot`、alpha 传播。
+/// Stable index into an armature's creation-order slot storage. Drawing and
+/// hit testing follow `Armature::get_slots`, independent of this identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SlotIdx(pub u32);
 

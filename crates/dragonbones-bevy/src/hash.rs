@@ -105,10 +105,10 @@ pub(crate) fn slot_visual_hash(slot: &Slot) -> u64 {
 /// armature for one frame.
 ///
 /// Slot iteration order is part of the hash (the draw order feeds the z write),
-/// so re-sorting `armature.slots` marks the armature dirty as well.
+/// so changing slot draw order marks the armature dirty as well.
 pub(crate) fn armature_pose_hash(armature: &Armature) -> u64 {
     let mut hasher = PoseHasher::new();
-    for slot in &armature.slots {
+    for slot in armature.get_slots() {
         hasher.mix(u64::from(slot.idx.0));
         hash_matrix(&mut hasher, &slot.base.global_transform_matrix);
         hasher.mix_bool(slot.visible);

@@ -60,7 +60,7 @@ impl PathConstraint {
         let path_offset = slots
             .get(path_slot)
             .and_then(slot_raw_display)
-            .and_then(|display| match display.kind {
+            .and_then(|display| match &display.kind {
                 DisplayKind::Path { geometry, .. } => Some(geometry.offset),
                 _ => None,
             })?;
@@ -123,10 +123,11 @@ impl PathConstraint {
         flip_x: bool,
         flip_y: bool,
     ) {
-        let Some(slot_pos) = slots.iter().position(|slot| slot.idx == self.path_slot) else {
-            return;
-        };
-        let Some(geometry) = slots[slot_pos].geometry_data.clone() else {
+        let slot_pos = self.path_slot.index();
+        let Some(geometry) = slots
+            .get(slot_pos)
+            .and_then(|slot| slot.geometry_data.clone())
+        else {
             return;
         };
         if geometry.offset != self.path_offset {
@@ -889,7 +890,7 @@ struct PathInfo {
     curve_lengths: Vec<f64>,
 }
 
-fn slot_raw_display(slot: &Slot) -> Option<crate::model::DisplayData> {
+fn slot_raw_display(slot: &Slot) -> Option<std::sync::Arc<crate::model::DisplayData>> {
     let index = slot
         .display_frame
         .or_else(|| (!slot.display_frames.is_empty()).then_some(0))?;
@@ -980,7 +981,7 @@ mod tests {
                     ..Default::default()
                 },
             })),
-            weight: Some(Box::new(WeightData {
+            weight: Some(std::sync::Arc::new(WeightData {
                 count: 3,
                 offset: 8,
                 bones: weight_bones.into_iter().map(str::to_string).collect(),

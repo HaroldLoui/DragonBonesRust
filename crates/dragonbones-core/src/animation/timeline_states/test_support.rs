@@ -319,6 +319,7 @@ impl CtxFixture {
             armature_idx: ArmatureIdx(0),
             armature_data,
             bones,
+            draw_order: &slots.iter().map(|slot| slot.idx).collect::<Vec<_>>(),
             slots,
             constraints,
             actions,

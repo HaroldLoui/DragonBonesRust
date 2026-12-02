@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
+use std::sync::Arc;
 
 use crate::core::enums::{
     ActionType, BlendMode, BoneType, DisplayType, TimelineType, TweenType, binary_offset,
@@ -755,7 +756,7 @@ impl ObjectDataParser {
             {
                 for display in displays.iter_mut().flatten() {
                     if display.name == spec.this_mesh
-                        && let DisplayKind::Mesh { geometry, .. } = &mut display.kind
+                        && let DisplayKind::Mesh { geometry, .. } = &mut Arc::make_mut(display).kind
                     {
                         geometry.share_from(&target_geometry);
                     }
@@ -992,7 +993,7 @@ impl ObjectDataParser {
                         // 即本循环已 push 的条数。
                         let displays_len = skin
                             .get_displays(&slot_name)
-                            .map_or(0, <[Option<DisplayData>]>::len);
+                            .map_or(0, |frames| frames.len());
                         let display = if raw_display.is_null() {
                             None
                         } else {
@@ -1105,7 +1106,7 @@ impl ObjectDataParser {
             DisplayType::BoundingBox => {
                 let bounding_box = self.parse_bounding_box(raw)?;
                 display.kind = DisplayKind::BoundingBox {
-                    bounding_box: Some(Box::new(bounding_box)),
+                    bounding_box: Some(Arc::new(bounding_box)),
                 };
             }
             DisplayType::Path => {
@@ -1501,7 +1502,7 @@ impl ObjectDataParser {
             cursor += 1 + usize::try_from(vertex_bone_count).unwrap_or(0);
         }
         weight.count = weight_count;
-        geometry.weight = Some(Box::new(weight));
+        geometry.weight = Some(Arc::new(weight));
     }
 
     fn parse_animation(&mut self, raw: &Value) -> AnimationData {
@@ -3255,7 +3256,7 @@ impl ObjectDataParser {
                 }
             }
 
-            geometry.weight = Some(Box::new(weight));
+            geometry.weight = Some(Arc::new(weight));
         }
     }
 

@@ -129,7 +129,6 @@ fn slot_names(factory: &BaseFactory, idx: ArmatureIdx) -> Vec<String> {
     factory
         .armature(idx)
         .get_slots()
-        .iter()
         .map(|s| s.slot_name.clone())
         .collect()
 }
@@ -150,7 +149,6 @@ fn slots_with_dirty(factory: &BaseFactory, idx: ArmatureIdx, flag: bool) -> Vec<
     factory
         .armature(idx)
         .get_slots()
-        .iter()
         .filter(|s| s.transform_dirty == flag)
         .map(|s| s.slot_name.clone())
         .collect()
@@ -231,23 +229,26 @@ fn inject_child_display(factory: &mut BaseFactory, key: &str, inherit_animation:
         .displays
         .get_mut(&slot_name)
         .unwrap_or_else(|| panic!("皮肤 `{skin_name}` 无槽 `{slot_name}` 的显示列表"));
-    displays[frame_index] = Some(DisplayData {
-        name: CHILD_ARMATURE.into(),
-        path: CHILD_ARMATURE.into(), // `_getSlotDisplay` TS:255：armatureName = displayData.path
-        transform: Transform::default(),
-        parent: skin_name.clone(),
-        kind: DisplayKind::Armature {
-            inherit_animation,
-            actions: vec![ActionData {
-                action_type: ActionType::Play,
-                name: "walk".into(),
-                bone: None,
-                slot: None,
-                data: None,
-            }],
-            armature: Some(CHILD_ARMATURE.into()),
-        },
-    });
+    displays[frame_index] = Some(
+        DisplayData {
+            name: CHILD_ARMATURE.into(),
+            path: CHILD_ARMATURE.into(), // `_getSlotDisplay` TS:255：armatureName = displayData.path
+            transform: Transform::default(),
+            parent: skin_name.clone(),
+            kind: DisplayKind::Armature {
+                inherit_animation,
+                actions: vec![ActionData {
+                    action_type: ActionType::Play,
+                    name: "walk".into(),
+                    bone: None,
+                    slot: None,
+                    data: None,
+                }],
+                armature: Some(CHILD_ARMATURE.into()),
+            },
+        }
+        .into(),
+    );
 }
 
 /// F3.9 / D-3.2：子骨架接线（golden 无覆盖）——`inherit_animation` 两变体 +
@@ -443,7 +444,6 @@ fn slot_sort_stability_and_z_index_rewrite() {
     let orders: Vec<i32> = factory
         .armature(idx)
         .get_slots()
-        .iter()
         .map(|s| s.z_order)
         .collect();
     assert!(
@@ -463,7 +463,6 @@ fn slot_sort_stability_and_z_index_rewrite() {
     let orders: Vec<i32> = factory
         .armature(idx)
         .get_slots()
-        .iter()
         .map(|s| s.z_order)
         .collect();
     assert_eq!(
@@ -482,7 +481,6 @@ fn slot_sort_stability_and_z_index_rewrite() {
     let mut expected: Vec<(String, f64)> = factory
         .armature(idx)
         .get_slots()
-        .iter()
         .map(|s| {
             (
                 s.slot_name.clone(),
@@ -504,7 +502,6 @@ fn slot_sort_stability_and_z_index_rewrite() {
     let orders: Vec<i32> = factory
         .armature(idx)
         .get_slots()
-        .iter()
         .map(|s| s.z_order)
         .collect();
     assert_eq!(
@@ -534,8 +531,7 @@ fn z_order_timeline_reorders_by_model_slot_identity_and_restores_original_order(
     factory.advance_one(armature_idx, 0.0);
     let ordered: Vec<_> = factory
         .armature(armature_idx)
-        .slots
-        .iter()
+        .get_slots()
         .map(|slot| (slot.slot_name.as_str(), slot.z_order))
         .collect();
     for (position, (name, z_order)) in ordered.iter().enumerate() {
@@ -551,8 +547,7 @@ fn z_order_timeline_reorders_by_model_slot_identity_and_restores_original_order(
     assert_eq!(
         factory
             .armature(armature_idx)
-            .slots
-            .iter()
+            .get_slots()
             .map(|slot| slot.slot_name.as_str())
             .collect::<Vec<_>>(),
         sorted_names.iter().map(String::as_str).collect::<Vec<_>>()
@@ -693,7 +688,6 @@ fn display_index_negative_returns_early_in_slot_update() {
         let armature = factory.armature(idx);
         let mut valid = armature
             .get_slots()
-            .iter()
             .filter(|s| s.display.is_some() && s.display_index >= 0);
         let target = valid
             .next()

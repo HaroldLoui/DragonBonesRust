@@ -1426,7 +1426,7 @@ fn handle_content_keys(
             return;
         };
         preview.flash = !preview.flash;
-        for slot in &armature.slots {
+        for slot in armature.get_slots() {
             let mut color = slot.color_transform;
             if preview.flash {
                 // Additive white flash; offsets are applied by the material
@@ -1466,7 +1466,7 @@ fn handle_content_keys(
     let Some(armature) = runtime.armature(instance.armature) else {
         return;
     };
-    for slot in &armature.slots {
+    for slot in armature.get_slots() {
         if slot.display_frames.len() < 2 {
             continue;
         }
@@ -1911,7 +1911,7 @@ fn draw_debug_gizmos(
                 gizmos.line_2d(parent_joint, joint, BONE_LINE);
             }
         }
-        for slot in &armature.slots {
+        for slot in armature.get_slots() {
             let matrix = &slot.global_transform_matrix;
             let joint = root
                 .transform_point(Vec3::new(matrix.tx as f32, matrix.ty as f32, 0.0))

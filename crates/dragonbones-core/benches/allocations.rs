@@ -22,6 +22,7 @@ use serde_json::Value;
 struct CountingAlloc;
 
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+static FREED_BYTES: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 unsafe impl GlobalAlloc for CountingAlloc {
@@ -32,12 +33,14 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        FREED_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
         ALLOC_BYTES.fetch_add(new_size.saturating_sub(layout.size()), Ordering::Relaxed);
+        FREED_BYTES.fetch_add(layout.size().saturating_sub(new_size), Ordering::Relaxed);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -46,6 +49,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 static ALLOCATOR: CountingAlloc = CountingAlloc;
 
 fn reset() {
+    FREED_BYTES.store(0, Ordering::Relaxed);
     ALLOC_COUNT.store(0, Ordering::Relaxed);
     ALLOC_BYTES.store(0, Ordering::Relaxed);
 }
@@ -111,11 +115,46 @@ fn measure_advance(rig: &common::Rig, frames: usize) -> (usize, usize, f64) {
     (allocs, bytes, elapsed)
 }
 
+// Subtract deallocations over this interval to measure live requested heap
+// bytes. Asset parsing and dynamic allocator overhead are outside the metric.
+fn active_bytes_per_instance(rig: &common::Rig) -> usize {
+    const INSTANCES: usize = 100;
+    let mut factory = BaseFactory::new();
+    let key = rig.spec.ske_stem;
+    factory.parse_dragon_bones_data(&rig.ske, key).unwrap();
+    assert!(factory.parse_texture_atlas_data(&rig.tex, key));
+    reset();
+    for _ in 0..INSTANCES {
+        let idx = factory
+            .build_armature(
+                rig.spec.armature_name,
+                key,
+                "",
+                key,
+                Box::new(dragonbones_core::armature::NullArmatureProxy::new()),
+            )
+            .unwrap();
+        common::attach_and_play(&mut factory, idx, rig.spec.animation);
+    }
+    for _ in 0..16 {
+        factory.advance_time(DT);
+    }
+    (ALLOC_BYTES.load(Ordering::Relaxed) - FREED_BYTES.load(Ordering::Relaxed)) / INSTANCES
+}
+
 fn main() {
     println!("== per-rig (allocations per operation) ==");
     println!(
-        "{:<14} {:>8} {:>10} {:>8} {:>10} {:>9} {:>9} {:>8}",
-        "rig", "parse_n", "parse_B", "build_n", "build_B", "adv_n/f", "adv_B/f", "adv_µs/f"
+        "{:<14} {:>8} {:>10} {:>8} {:>10} {:>9} {:>9} {:>8} {:>10}",
+        "rig",
+        "parse_n",
+        "parse_B",
+        "build_n",
+        "build_B",
+        "adv_n/600",
+        "adv_B/600",
+        "adv_µs/f",
+        "live_B/rig"
     );
     for spec in common::RIGS {
         let rig = common::load_rig(spec);
@@ -123,15 +162,16 @@ fn main() {
         let (build_n, build_b) = measure_build(&rig);
         let (adv_n, adv_b, elapsed) = measure_advance(&rig, 600);
         println!(
-            "{:<14} {:>8} {:>10} {:>8} {:>10} {:>9} {:>9} {:>8.2}",
+            "{:<14} {:>8} {:>10} {:>8} {:>10} {:>9} {:>9} {:>8.2} {:>10}",
             spec.name,
             parse_n,
             parse_b,
             build_n,
             build_b,
-            adv_n / 600,
-            adv_b / 600,
-            elapsed * 1e6 / 600.0
+            adv_n,
+            adv_b,
+            elapsed * 1e6 / 600.0,
+            active_bytes_per_instance(&rig)
         );
     }
 

@@ -4,7 +4,6 @@ use bevy::math::Affine3A;
 use bevy::prelude::*;
 use bevy::sprite_render::MeshMaterial2d;
 use dragonbones_core::armature::{ArmatureIdx, SlotIdx};
-use dragonbones_core::factory::BaseFactory;
 
 use crate::blend::DragonBonesBlend;
 use crate::hash::{armature_pose_hash, slot_visual_hash};
@@ -43,9 +42,7 @@ use crate::runtime::{
 ///    hashes the armature's pose and compares it with the root affine against the
 ///    values stored in the armature binding. Idle armatures (paused animation,
 ///    static props) skip the whole per-slot pass.
-/// 2. **slot level**: `armature.slots` is indexed through a [`SlotIdx`] → order
-///    map built once per *dirty* armature per frame instead of a linear `find`
-///    per slot (the previous MVP was O(slots²)).
+/// 2. Each slot is addressed by its stable ID. Its cached draw rank supplies z.
 ///
 /// Child-armature displays are resolved first: a child armature's world matrix
 /// is the owning slot's world matrix, and it is only visible when it is the
@@ -64,7 +61,6 @@ use crate::runtime::{
 /// in place so the capacity survives across frames.
 #[derive(Default)]
 pub(crate) struct SyncScratch {
-    slot_orders: HashMap<ArmatureIdx, HashMap<SlotIdx, usize>>,
     top_affines: HashMap<ArmatureIdx, Affine3A>,
     top_visible: HashMap<ArmatureIdx, bool>,
     child_links: Vec<(ArmatureIdx, Entity, ArmatureIdx, Entity)>,
@@ -104,7 +100,6 @@ pub(crate) fn sync_dragonbones(
 ) {
     let (factory, bindings) = runtime.split_mut();
     let SyncScratch {
-        slot_orders,
         top_affines,
         top_visible,
         child_links,
@@ -112,7 +107,6 @@ pub(crate) fn sync_dragonbones(
         resolved,
         dirty,
     } = &mut *scratch;
-    slot_orders.clear();
     top_affines.clear();
     top_visible.clear();
     child_links.clear();
@@ -142,12 +136,6 @@ pub(crate) fn sync_dragonbones(
     // 2) Child-armature resolution (skipped entirely for the common no-child
     //    case, which keeps idle armatures cheap).
     if !child_links.is_empty() {
-        let parents: HashSet<ArmatureIdx> = child_links.iter().map(|link| link.2).collect();
-        for parent in parents {
-            if let Some(orders) = slot_order_map(factory, parent) {
-                slot_orders.insert(parent, orders);
-            }
-        }
         // Slot identity of the parent slots used by child armatures.
         let wanted: HashSet<Entity> = child_links.iter().map(|link| link.3).collect();
         for (entity, slot_ref, _global, _visibility, _mesh, _material, _visual) in &mut slots {
@@ -174,13 +162,6 @@ pub(crate) fn sync_dragonbones(
             let Some(&(slot_armature, slot_idx)) = parent_slot_info.get(&parent_slot) else {
                 continue;
             };
-            let Some(order) = slot_orders
-                .get(&slot_armature)
-                .and_then(|orders| orders.get(&slot_idx))
-                .copied()
-            else {
-                continue;
-            };
             let Some(armature) = factory
                 .armatures
                 .get(slot_armature.index())
@@ -188,9 +169,10 @@ pub(crate) fn sync_dragonbones(
             else {
                 continue;
             };
-            let Some(slot) = armature.slots.get(order) else {
+            let Some(slot) = armature.slots.get(slot_idx.index()) else {
                 continue;
             };
+            let order = slot.draw_rank;
             let mut slot_world =
                 parent_affine * matrix_to_affine3a(&slot.base.global_transform_matrix, 0.0);
             slot_world.translation.z = parent_affine.translation.z + slot_z(order);
@@ -278,12 +260,6 @@ pub(crate) fn sync_dragonbones(
             dirty.insert(armature_idx);
         }
     }
-    for armature_idx in dirty.iter().copied().collect::<Vec<_>>() {
-        if let Some(orders) = slot_order_map(factory, armature_idx) {
-            slot_orders.insert(armature_idx, orders);
-        }
-    }
-
     // 5) Per-slot pass for dirty armatures.
     for (_entity, slot_ref, mut global, mut visibility, mesh_handle, mut material, mut visual) in
         &mut slots
@@ -294,13 +270,6 @@ pub(crate) fn sync_dragonbones(
         let Some(&(root_affine, armature_visible)) = resolved.get(&slot_ref.armature) else {
             continue;
         };
-        let Some(order) = slot_orders
-            .get(&slot_ref.armature)
-            .and_then(|orders| orders.get(&slot_ref.slot))
-            .copied()
-        else {
-            continue;
-        };
         let Some(armature) = factory
             .armatures
             .get(slot_ref.armature.index())
@@ -308,9 +277,10 @@ pub(crate) fn sync_dragonbones(
         else {
             continue;
         };
-        let Some(slot) = armature.slots.get(order) else {
+        let Some(slot) = armature.slots.get(slot_ref.slot.index()) else {
             continue;
         };
+        let order = slot.draw_rank;
         debug_assert_eq!(slot.idx, slot_ref.slot);
 
         let world = match visual.kind {
@@ -527,29 +497,6 @@ pub(crate) fn sync_dragonbones(
             visual.color_offset = color_offset;
         }
     }
-}
-
-/// `SlotIdx` → position in `armature.slots` for one armature.
-///
-/// Core re-sorts `armature.slots` while playing zOrder/zIndex timelines, so the
-/// map is rebuilt when the armature is dirty (or, for a parent slot of a child
-/// armature, every frame it is needed).
-fn slot_order_map(
-    factory: &BaseFactory,
-    armature_idx: ArmatureIdx,
-) -> Option<HashMap<SlotIdx, usize>> {
-    let armature = factory
-        .armatures
-        .get(armature_idx.index())
-        .and_then(Option::as_ref)?;
-    Some(
-        armature
-            .slots
-            .iter()
-            .enumerate()
-            .map(|(order, slot)| (slot.idx, order))
-            .collect(),
-    )
 }
 
 /// Positions [`DragonBonesBoneAttachment`] entities after the armature sync.

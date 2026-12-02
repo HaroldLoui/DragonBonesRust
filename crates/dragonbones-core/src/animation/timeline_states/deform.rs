@@ -101,7 +101,7 @@ mod tests {
             ..DisplayData::default()
         };
         let frame = DisplayFrame {
-            raw_display_data: Some(display),
+            raw_display_data: Some(display.into()),
             deform_vertices: vec![1.0; 4],
             ..DisplayFrame::default()
         };

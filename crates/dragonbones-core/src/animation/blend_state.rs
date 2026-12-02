@@ -12,9 +12,8 @@ pub enum BlendStateKind {
 
 /// Lookup identity only. It is never used to determine update order.
 ///
-/// `target_name` 用 `Arc<str>` 而非 `String`：每帧 `update_groups` 会对每条
-/// bone/slot timeline 克隆 key（仅作为 HashMap 查找身份），`String` 克隆会在
-/// 动画推进热路径上产生每帧数十次分配。语义不变（Hash/Eq 仍按 str）。
+/// Timelines and the map share the target name. Frame updates borrow the key;
+/// only inserting an entry clones its name handle.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BlendStateKey {
     pub kind: BlendStateKind,
