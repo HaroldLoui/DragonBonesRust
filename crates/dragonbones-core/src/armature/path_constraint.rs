@@ -559,8 +559,8 @@ impl PathConstraint {
                 position *= path_length;
             }
             if percent_spacing {
-                for i in 0..space_count {
-                    self.spaces[i] *= path_length;
+                for space in &mut self.spaces[..space_count] {
+                    *space *= path_length;
                 }
             }
             curve_vertices.resize(8, 0.0);
@@ -672,8 +672,8 @@ impl PathConstraint {
             position *= path_length;
         }
         if percent_spacing {
-            for i in 0..space_count {
-                self.spaces[i] *= path_length;
+            for space in &mut self.spaces[..space_count] {
+                *space *= path_length;
             }
         }
 
@@ -729,13 +729,13 @@ impl PathConstraint {
                 let mut dfy = (cy1 - ay1) * 0.3 + tmpy + dddfy * 0.16666667;
                 curve_length = (dfx * dfx + dfy * dfy).sqrt();
                 self.segments[0] = curve_length;
-                for index in 1..8 {
+                for length in &mut self.segments[1..8] {
                     dfx += ddfx;
                     dfy += ddfy;
                     ddfx += dddfx;
                     ddfy += dddfy;
                     curve_length += (dfx * dfx + dfy * dfy).sqrt();
-                    self.segments[index] = curve_length;
+                    *length = curve_length;
                 }
                 dfx += ddfx;
                 dfy += ddfy;

@@ -12,18 +12,49 @@ pub enum BlendStateKind {
 
 /// Lookup identity only. It is never used to determine update order.
 ///
-/// Timelines and the map share the target name. Frame updates borrow the key;
-/// only inserting an entry clones its name handle.
+/// The runtime interns each (kind, name) once when building its timeline axes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BlendStateKey {
     pub kind: BlendStateKind,
     pub target_name: std::sync::Arc<str>,
 }
 
-/// 热路径逐帧查表用的 `BlendState` 容器：`rustc-hash` 的 FxHash 比默认
-/// SipHash 快，且本表只做 key 查找与逐值重置（`reset_blend_states` 的
-/// 迭代顺序不影响数值语义），不会改变任何动画结果。
+/// Public name-keyed blend states for callers maintaining their own mapping.
 pub type BlendStates = rustc_hash::FxHashMap<BlendStateKey, BlendState>;
+
+/// Append-only while any timelines are alive. Playback can use IndexMap's
+/// dense indices as entries never move on insertion or per-frame reset.
+/// Animation::on_clear drops every state before clearing the table.
+pub(crate) type BlendTable =
+    indexmap::IndexMap<BlendStateKey, BlendState, rustc_hash::FxBuildHasher>;
+
+/// Same hash as BlendStateKey, without allocating an Arc on a lookup hit.
+#[derive(Hash)]
+struct BlendLookup<'a> {
+    kind: BlendStateKind,
+    target_name: &'a str,
+}
+
+impl indexmap::Equivalent<BlendStateKey> for BlendLookup<'_> {
+    fn equivalent(&self, key: &BlendStateKey) -> bool {
+        self.kind == key.kind && self.target_name == key.target_name.as_ref()
+    }
+}
+
+pub(crate) fn bind_blend(
+    states: &mut BlendTable,
+    kind: BlendStateKind,
+    target_name: &str,
+) -> usize {
+    if let Some(index) = states.get_index_of(&BlendLookup { kind, target_name }) {
+        return index;
+    }
+    let key = BlendStateKey {
+        kind,
+        target_name: target_name.into(),
+    };
+    states.insert_full(key, BlendState::default()).0
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BlendState {
@@ -93,7 +124,38 @@ impl BlendState {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlendState, BlendStateKey, BlendStateKind, BlendStates};
+    use super::{BlendState, BlendStateKey, BlendStateKind, BlendStates, BlendTable, bind_blend};
+
+    #[test]
+    fn binding_keeps_indices_across_growth_and_weight_resets() {
+        let mut table = BlendTable::default();
+        let transform = bind_blend(&mut table, BlendStateKind::BoneTransform, "root");
+        let alpha = bind_blend(&mut table, BlendStateKind::BoneAlpha, "root");
+        assert_ne!(transform, alpha);
+        assert!(table[transform].update(1, 0.5));
+        for index in 0..256 {
+            bind_blend(
+                &mut table,
+                BlendStateKind::SlotDeform,
+                &format!("slot_{index}"),
+            );
+        }
+        assert_eq!(
+            bind_blend(&mut table, BlendStateKind::BoneTransform, "root"),
+            transform
+        );
+        assert_eq!(table[transform].blend_weight, 0.5);
+        assert_eq!(table[alpha].dirty, 0);
+        for state in table.values_mut() {
+            state.reset();
+        }
+        assert_eq!(
+            bind_blend(&mut table, BlendStateKind::BoneAlpha, "root"),
+            alpha
+        );
+        assert_eq!(table[transform].dirty, 0);
+        assert_eq!(table.len(), 258);
+    }
 
     #[test]
     fn first_writer_gets_full_budget_and_same_layer_accumulates() {

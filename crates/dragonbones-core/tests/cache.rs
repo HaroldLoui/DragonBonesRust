@@ -281,3 +281,168 @@ fn cache_rate_setter_recurses_into_child_armature() {
     let rebuilt = build_dragon(&mut factory);
     assert_eq!(factory.armature(rebuilt).cache_frame_rate(), 24.0);
 }
+
+fn play_from_start(factory: &mut BaseFactory, id: ArmatureIdx, name: &str) {
+    let animation = &mut factory.armature_mut(id).animation;
+    animation.reset();
+    animation.goto_and_play_by_time(name, 0.0, 0).unwrap();
+}
+
+fn dragon_pose(factory: &BaseFactory, id: ArmatureIdx) -> Vec<[f64; 6]> {
+    let armature = factory.armature(id);
+    armature
+        .bones
+        .iter()
+        .map(|b| &b.global_transform_matrix)
+        .chain(armature.slots.iter().map(|s| &s.global_transform_matrix))
+        .map(|m| [m.a, m.b, m.c, m.d, m.tx, m.ty])
+        .collect()
+}
+
+#[test]
+fn live_rows_match_the_table_and_revisiting_frames_reuses_storage() {
+    let mut f = dragon_factory();
+    let id = build_dragon(&mut f);
+    f.attach_armature(f.root_clock(), id).unwrap();
+    f.set_armature_cache_frame_rate(id, 24.0);
+    let mut warm_size = 0;
+    for (pass, name) in ["walk", "stand", "walk", "stand"].into_iter().enumerate() {
+        play_from_start(&mut f, id, name);
+        for _ in 0..72 {
+            f.advance_time(1.0 / 24.0);
+            let arm = f.armature(id);
+            let cache = arm.frame_cache.animation(name).unwrap();
+            let frame = usize::try_from(arm.cache_frame_index).unwrap();
+            assert!(cache.cached_frames[frame]);
+            for bone in &arm.bones {
+                let row = &cache.bone_indices[&bone.bone_name];
+                assert_eq!(row.len(), cache.cached_frames.len());
+                assert_eq!(bone.cached_frame_indices.as_ref(), Some(row));
+                assert!(row[frame] >= 0);
+            }
+            for slot in &arm.slots {
+                if let Some(row) = &slot.cached_frame_indices {
+                    assert_eq!(row, &cache.slot_indices[&slot.slot_name]);
+                }
+            }
+        }
+        let size = f.armature(id).frame_cache.frames.len();
+        if pass == 1 {
+            warm_size = size;
+        }
+        if pass > 1 {
+            assert_eq!(size, warm_size);
+        }
+    }
+}
+
+#[test]
+fn switching_animations_at_the_same_frame_refreshes_only_the_target_instance() {
+    let mut f = dragon_factory();
+    let a = build_dragon(&mut f);
+    let b = build_dragon(&mut f);
+    for id in [a, b] {
+        f.attach_armature(f.root_clock(), id).unwrap();
+        f.set_armature_cache_frame_rate(id, 24.0);
+    }
+    play_from_start(&mut f, a, "walk");
+    play_from_start(&mut f, b, "stand");
+    f.advance_time(1.0 / 24.0);
+    let walk = dragon_pose(&f, a);
+    let stand = dragon_pose(&f, b);
+    assert_ne!(walk, stand);
+    assert_eq!(
+        f.armature(a).cache_frame_index,
+        f.armature(b).cache_frame_index
+    );
+    for name in ["stand", "walk"] {
+        play_from_start(&mut f, a, name);
+        f.advance_time(1.0 / 24.0);
+        let expected = if name == "walk" { &walk } else { &stand };
+        assert_eq!(&dragon_pose(&f, a), expected);
+        assert!(
+            f.armature(b).frame_cache.animations["walk"]
+                .cached_frames
+                .iter()
+                .all(|hit| !hit)
+        );
+    }
+}
+
+#[test]
+fn replacing_a_same_named_animation_uses_the_source_ir_and_keeps_other_names() {
+    let mut f = dragon_factory();
+    let id = build_dragon(&mut f);
+    let expected = build_dragon(&mut f);
+    for arm in [id, expected] {
+        f.attach_armature(f.root_clock(), arm).unwrap();
+    }
+    f.set_armature_cache_frame_rate(id, 24.);
+    play_from_start(&mut f, id, "walk");
+    for _ in 0..32 {
+        f.advance_time(1.0 / 24.0);
+    }
+    let warm_size = f.armature(id).frame_cache.frames.len();
+
+    // Same armature and animation names in another data set, but the only
+    // animation is a renamed stand. Its duration and IR differ from walk.
+    let mut src = read_value(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/Dragon/Dragon_ske.json"),
+    );
+    src["name"] = "another".into();
+    let clips = src["armature"][0]["animation"].as_array_mut().unwrap();
+    clips.retain(|clip| clip["name"] == "stand");
+    clips[0]["name"] = "walk".into();
+    f.parse_dragon_bones_data(&src, "another").unwrap();
+    assert!(f.replace_animation(id, "another", "Dragon", false));
+    assert!(f.armature(id).animation.has_animation("jump"));
+    play_from_start(&mut f, id, "walk");
+    play_from_start(&mut f, expected, "stand");
+    for _ in 0..32 {
+        f.advance_time(1.0 / 24.0);
+        assert_eq!(f.armature(id).cache_frame_index, -1);
+        assert_eq!(dragon_pose(&f, id), dragon_pose(&f, expected));
+    }
+    assert_eq!(warm_size, f.armature(id).frame_cache.frames.len());
+    assert!(f.replace_animation(id, "another", "Dragon", true));
+    assert_eq!(f.armature(id).animation.animation_names(), ["walk"]);
+    assert!(!f.armature(id).animation.has_animation("stand"));
+}
+
+#[test]
+fn blending_skips_cache_then_rebinds_the_surviving_animation() {
+    use dragonbones_core::core::enums::AnimationFadeOutMode;
+
+    let mut f = dragon_factory();
+    let id = build_dragon(&mut f);
+    f.attach_armature(f.root_clock(), id).unwrap();
+    f.set_armature_cache_frame_rate(id, 24.0);
+    play_from_start(&mut f, id, "walk");
+    for _ in 0..24 {
+        f.advance_time(1.0 / 24.0);
+    }
+    let walk_rows = f.armature(id).frame_cache.animations["walk"]
+        .bone_indices
+        .clone();
+    f.armature_mut(id)
+        .animation
+        .fade_in_with_options("stand", 0.25, 0, 0, None, AnimationFadeOutMode::All)
+        .unwrap();
+    f.advance_time(1.0 / 24.0);
+    assert_eq!(f.armature(id).animation.states().count(), 2);
+    assert_eq!(f.armature(id).cache_frame_index, -1);
+    for _ in 0..16 {
+        f.advance_time(1.0 / 24.0);
+    }
+    let arm = f.armature(id);
+    assert_eq!(arm.animation.states().count(), 1);
+    assert_eq!(arm.frame_cache.animations["walk"].bone_indices, walk_rows);
+    let stand = &arm.frame_cache.animations["stand"];
+    assert!(stand.cached_frames[usize::try_from(arm.cache_frame_index).unwrap()]);
+    for bone in &arm.bones {
+        assert_eq!(
+            bone.cached_frame_indices.as_ref(),
+            stand.bone_indices.get(&bone.bone_name)
+        );
+    }
+}

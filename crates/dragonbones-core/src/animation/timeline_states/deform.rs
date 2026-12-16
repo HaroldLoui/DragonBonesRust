@@ -18,51 +18,13 @@ pub(crate) fn blend(
     let Some(frame) = slot.display_frames.get_mut(display_index) else {
         return false;
     };
-    // Official iterates the full `_deformCount` without clamping
-    // (`TimelineState.ts:921`). A JS array write past the end extends the
-    // array; reproduce that by growing first, then let out-of-range source
-    // reads become NaN (JS `undefined * number`).
-    if frame.deform_vertices.len() < timeline.deform_count {
-        frame.deform_vertices.resize(timeline.deform_count, 0.0);
-    }
-    for index in 0..timeline.deform_count {
-        let value = if timeline.is_pose {
-            0.0
-        } else if index < timeline.deform_offset {
-            timeline
-                .source
-                .root_info()
-                .and_then(|root| {
-                    root.ir
-                        .frame_float_array
-                        .get(timeline.same_value_offset + index)
-                })
-                .copied()
-                .unwrap_or(f64::NAN)
-        } else if index < timeline.deform_offset + timeline.value_count {
-            timeline
-                .results
-                .get(index - timeline.deform_offset)
-                .copied()
-                .unwrap_or(f64::NAN)
-        } else {
-            timeline
-                .source
-                .root_info()
-                .and_then(|root| {
-                    root.ir
-                        .frame_float_array
-                        .get(timeline.same_value_offset + index - timeline.value_count)
-                })
-                .copied()
-                .unwrap_or(f64::NAN)
-        };
-        if blend_dirty > 1 {
-            frame.deform_vertices[index] += value * blend_weight;
-        } else {
-            frame.deform_vertices[index] = value * blend_weight;
-        }
-    }
+    blend_vertices(
+        timeline,
+        &mut frame.deform_vertices,
+        timeline.is_pose,
+        blend_weight,
+        blend_dirty,
+    );
     let geometry_matches = slot
         .geometry_data
         .as_ref()
@@ -73,6 +35,52 @@ pub(crate) fn blend(
     let dirty = geometry_matches && (is_blend_dirty || timeline.base.dirty);
     timeline.base.dirty = false;
     dirty
+}
+
+/// Slot and surface deformation use a constant prefix/suffix around the
+/// animated range (TimelineState.ts:555 and :921). Preserve JS array growth
+/// and NaN for missing source values. Extra destination vertices are untouched.
+pub(super) fn blend_vertices(
+    timeline: &TimelineInstance,
+    vertices: &mut Vec<f64>,
+    is_pose: bool,
+    weight: f64,
+    dirty: u32,
+) {
+    if vertices.len() < timeline.deform_count {
+        vertices.resize(timeline.deform_count, 0.0);
+    }
+    let constants = timeline
+        .source
+        .root_info()
+        .map_or(&[][..], |root| root.ir.frame_float_array.as_slice());
+    let results = timeline.results();
+    let range = timeline.deform_offset..timeline.deform_offset + timeline.value_count;
+    for (index, vertex) in vertices[..timeline.deform_count].iter_mut().enumerate() {
+        let value = if is_pose {
+            0.0
+        } else if range.contains(&index) {
+            results
+                .get(index - range.start)
+                .copied()
+                .unwrap_or(f64::NAN)
+        } else {
+            let offset = if index < range.start {
+                index
+            } else {
+                index - timeline.value_count
+            };
+            constants
+                .get(timeline.same_value_offset + offset)
+                .copied()
+                .unwrap_or(f64::NAN)
+        };
+        if dirty > 1 {
+            *vertex += value * weight;
+        } else {
+            *vertex = value * weight;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -179,7 +187,7 @@ mod tests {
             timeline.update_values(0.0, 1, 3, Some(action_time(0.0, TimelinePlayState::Play))),
             Some((true, true))
         );
-        assert_eq!(timeline.results, vec![10.0]);
+        assert_eq!(timeline.results(), vec![10.0]);
 
         let mut slot = Slot {
             display_frames: vec![DisplayFrame {

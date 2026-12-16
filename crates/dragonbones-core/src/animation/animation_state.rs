@@ -2,10 +2,9 @@
 
 use crate::core::enums::AnimationBlendType;
 use crate::model::{AnimationConfig, AnimationData};
-use std::collections::HashSet;
 
 use super::AnimationUpdateCtx;
-use super::blend_state::BlendStates;
+use super::blend_state::BlendTable;
 use super::state_id::StateId;
 use super::timeline_state::{ActionTimelineTime, TimelinePlayState};
 use super::timeline_states::TimelineInstance;
@@ -162,8 +161,6 @@ pub struct AnimationState {
     pub(crate) slot_blend_timelines: Vec<TimelineInstance>,
     pub(crate) constraint_timelines: Vec<TimelineInstance>,
     pub(crate) animation_timelines: Vec<TimelineInstance>,
-    pub(crate) pose_timeline_ids: Vec<u32>,
-    pub(crate) next_timeline_id: u32,
     pub(crate) parent: Option<StateId>,
     pub(crate) id: Option<StateId>,
     pub(crate) armature: Option<ArmatureIdx>,
@@ -211,8 +208,6 @@ impl Default for AnimationState {
             slot_blend_timelines: Vec::new(),
             constraint_timelines: Vec::new(),
             animation_timelines: Vec::new(),
-            pose_timeline_ids: Vec::new(),
-            next_timeline_id: 0,
             parent: None,
             id: None,
             armature: None,
@@ -485,7 +480,7 @@ impl AnimationState {
         context: &mut AnimationUpdateCtx<'_>,
         runtime: &mut RuntimeCtx<'_>,
         cache_frame_rate: f64,
-        blend_states: &mut BlendStates,
+        blend_states: &mut BlendTable,
     ) -> Vec<FadeEvent> {
         let fade_events = self.advance_time(passed_time, parent_weight_result);
         let event_active = self.parent.is_none() && self.action_enabled;
@@ -554,25 +549,16 @@ impl AnimationState {
                 update_timelines = false;
                 update_bone_timeline = false;
             } else {
-                *context.cache_frame_index = cache_frame_index;
-                let animation_name = self.animation_name.clone();
-                if let Some(cache) = context
+                // Armature publishes the cached bit after bones and slots have
+                // written their offsets. An out-of-range sample stays uncached.
+                if let Some(&hit) = context
                     .frame_cache
-                    .as_mut()
-                    .and_then(|cache| cache.animation_mut(&animation_name))
+                    .and_then(|cache| cache.cached_frames.get(cache_frame_index as usize))
                 {
-                    if cache
-                        .cached_frames
-                        .get(cache_frame_index as usize)
-                        .copied()
-                        .unwrap_or(false)
-                    {
-                        update_bone_timeline = false;
-                    } else if let Some(entry) =
-                        cache.cached_frames.get_mut(cache_frame_index as usize)
-                    {
-                        *entry = true;
-                    }
+                    *context.cache_frame_index = cache_frame_index;
+                    update_bone_timeline = !hit;
+                } else {
+                    *context.cache_frame_index = -1;
                 }
             }
         }
@@ -619,19 +605,9 @@ impl AnimationState {
         group: TimelineGroup,
         mut timeline: TimelineInstance,
         is_pose: bool,
-    ) -> u32 {
-        let id = self.next_timeline_id;
-        self.next_timeline_id = self
-            .next_timeline_id
-            .checked_add(1)
-            .expect("AnimationState exhausted timeline IDs");
-        timeline.id = id;
+    ) {
         timeline.is_pose = is_pose;
-        if is_pose {
-            self.pose_timeline_ids.push(id);
-        }
         self.timeline_group_mut(group).push(timeline);
-        id
     }
 
     pub(crate) fn timeline_group_mut(
@@ -655,15 +631,15 @@ impl AnimationState {
     }
 
     fn remove_pose_timelines(&mut self) {
-        if self.pose_timeline_ids.is_empty() {
-            return;
-        }
-        let pose_ids: HashSet<_> = self.pose_timeline_ids.iter().copied().collect();
         for group in TIMELINE_GROUP_UPDATE_ORDER {
-            self.timeline_group_mut(group)
-                .retain(|timeline| !pose_ids.contains(&timeline.id));
+            let timelines = self.timeline_group_mut(group);
+            timelines.retain(|timeline| !timeline.is_pose);
+            // Groups made entirely of fallback poses can otherwise retain
+            // dozens of empty timeline slots for the rest of the animation.
+            if timelines.is_empty() {
+                *timelines = Vec::new();
+            }
         }
-        self.pose_timeline_ids.clear();
     }
 
     #[must_use]
@@ -844,6 +820,7 @@ mod tests {
             data: Arc::clone(&data),
             owner_armature: "test".to_owned(),
             animation_name: "walk".to_owned(),
+            definition: None,
         };
         let timeline = TimelineInstance::new(
             TimelineType::BoneTranslate,
@@ -970,6 +947,7 @@ mod tests {
     fn fade_completion_removes_pose_timelines_but_keeps_animation_timelines() {
         let (mut state, pose_timeline) = pose_timeline_state();
         state.push_timeline(TimelineGroup::Bone, pose_timeline.clone(), true);
+        state.push_timeline(TimelineGroup::Slot, pose_timeline.clone(), true);
         state.push_timeline(TimelineGroup::Bone, pose_timeline, false);
         state.fade_state = FadeState::Complete;
         state.sub_fade_state = SubFadeState::Complete;
@@ -978,7 +956,8 @@ mod tests {
 
         assert_eq!(state.bone_timelines.len(), 1);
         assert!(!state.bone_timelines[0].is_pose);
-        assert!(state.pose_timeline_ids.is_empty());
+        assert!(state.slot_timelines.is_empty());
+        assert_eq!(state.slot_timelines.capacity(), 0);
         assert_eq!(state.sub_fade_state, SubFadeState::Fading);
     }
 
@@ -1129,7 +1108,7 @@ mod tests {
     /// 全部移除，普通动画 timeline 保留。
     #[test]
     fn reset_to_pose_resets_uncovered_bone_and_slot_then_removes_pose_axes() {
-        use crate::animation::blend_state::BlendStates;
+        use crate::animation::blend_state::BlendTable;
         use crate::animation::timeline_states::rebuild::rebuild;
         use crate::animation::timeline_states::test_support::{
             ARMATURE, CtxFixture, build_data, make_state, make_timeline, timeline_data, timeline_ir,
@@ -1198,7 +1177,7 @@ mod tests {
         fixture.bones[0].animation_pose.x = 5.0;
         fixture.bones[1].animation_pose.x = 7.0;
 
-        let mut blend_states = BlendStates::default();
+        let mut blend_states = BlendTable::default();
         fixture.with_context(|context| rebuild(&mut state, context, &mut blend_states));
 
         let uncovered_pose = state
@@ -1220,10 +1199,6 @@ mod tests {
             }),
             "resetToPose=true 时未覆盖槽 `slot` 应获得 pose Slot 轴（至少 SlotDisplay）"
         );
-        assert!(
-            !state.pose_timeline_ids.is_empty(),
-            "rebuild 后 pose_timeline_ids 应记录 fallback 轴"
-        );
 
         state.weight_result = 1.0;
         state.fade_state = FadeState::Complete;
@@ -1241,10 +1216,6 @@ mod tests {
         state.fade_state = FadeState::Complete;
         state.sub_fade_state = SubFadeState::Complete;
         state.finish_advance();
-        assert!(
-            state.pose_timeline_ids.is_empty(),
-            "fade 完成后 pose_timeline_ids 应清空"
-        );
         assert!(
             state
                 .bone_timelines

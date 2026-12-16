@@ -10,9 +10,6 @@ pub(crate) fn update_z_order_timeline(
     state: &AnimationState,
     context: &mut AnimationUpdateCtx<'_>,
 ) {
-    if timeline.source.animation_data().is_none() {
-        return;
-    }
     let action_time = state.action_timeline.as_ref().map(|action| {
         super::super::timeline_state::ActionTimelineTime {
             play_state: action.base.play_state,

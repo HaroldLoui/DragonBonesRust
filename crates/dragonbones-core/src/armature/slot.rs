@@ -915,8 +915,14 @@ impl Slot {
             self.texture_data = frame.texture_data.clone(); // :402
         }
 
-        // :405-408 有 diff 才继续
-        if self.display_frame != prev_display_frame
+        // Replacing a skin can change only the origin while keeping the
+        // same frame index, geometry and texture.
+        let origin = raw_display_data
+            .as_ref()
+            .or(display_data.as_ref())
+            .map(|d| d.transform);
+        if self.origin != origin
+            || self.display_frame != prev_display_frame
             || self.geometry_data != prev_geometry_data
             || self.texture_data != prev_texture_data
         {
@@ -1016,16 +1022,7 @@ impl Slot {
                 self.pivot_y = 0.0; // :456
             }
 
-            // ---- original transform（:459-468）----
-            if let Some(raw) = &raw_display_data {
-                // :460 // Compatible.（优先 raw！）
-                self.origin = Some(raw.transform); // :461（F3.3 值拷贝，data 只读）
-            } else if let Some(display) = &display_data {
-                // :463 // Compatible.
-                self.origin = Some(display.transform); // :464
-            } else {
-                self.origin = None; // :467
-            }
+            self.origin = origin; // :459-468 raw display takes precedence.
 
             // TODO remove slot offset.（TS:470 原注释保留）
             // （Deref 借用限制 → 拷贝局部再调用，见 `_updateGlobalTransformMatrix` 注）
@@ -1387,15 +1384,13 @@ impl Slot {
             return;
         };
 
-        // :821-822 只有变化才动
-        let changed = self
-            .display_frames
-            .get(index)
-            .expect("displayFrames[index]（TS 越界同样崩溃，Slot.ts:821）")
-            .raw_display_data
-            != display_data;
-        if !changed {
-            return;
+        // Slot.ts:821 compares object identity. Identical data from another
+        // skin may have a different cache binding.
+        let old = &self.display_frames[index].raw_display_data;
+        match (old, &display_data) {
+            (None, None) => return,
+            (Some(old), Some(new)) if Arc::ptr_eq(old, new) => return,
+            _ => {}
         }
 
         // :825-833 传 null → 回退 defaultSkin（先解析再做可变借用）
@@ -1615,6 +1610,9 @@ impl Slot {
     pub fn set_display_frame_count(&mut self, value: usize) {
         let prev_count = self.display_frames.len(); // :1075
         if prev_count < value {
+            if prev_count == 0 {
+                self.display_frames.reserve_exact(value);
+            }
             // :1076 扩容（TS 从池借 DisplayFrame → Rust default，_onClear 等价）
             self.display_frames
                 .resize_with(value, DisplayFrame::default); // :1077-1081

@@ -24,7 +24,6 @@ use crate::core::enums::{TimelineType, binary_offset};
 use crate::model::{AnimationData, ArmatureData, DragonBonesData, RootInfo, TimelineData};
 
 use super::animation_state::AnimationState;
-use super::blend_state::BlendStateKey;
 use super::state_id::StateId;
 use super::timeline_state::{
     ActionTimelineTime, BaseTimelineState, TimelineTimeInput, TweenFrameParameters,
@@ -44,11 +43,17 @@ pub(crate) struct AnimationTimelineSource {
     pub(crate) data: Arc<DragonBonesData>,
     pub(crate) owner_armature: String,
     pub(crate) animation_name: String,
+    // Animation::replace_animations also accepts caller-owned definitions.
+    // Keep their timelines alive even after a later replacement.
+    pub(crate) definition: Option<Arc<AnimationData>>,
 }
 
 impl AnimationTimelineSource {
     #[must_use]
     pub(crate) fn animation_data(&self) -> Option<&AnimationData> {
+        if let Some(definition) = &self.definition {
+            return Some(definition);
+        }
         self.data
             .armatures
             .get(&self.owner_armature)?
@@ -75,31 +80,23 @@ pub(crate) enum ValueArrayKind {
     SlotColor,
 }
 
-/// One owned runtime axis. Its `target`/`blend_key` refer to stable armature IDs;
+/// One owned runtime axis. Its target and blend index are fixed at build time;
 /// immutable animation IR is resolved through `source`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TimelineInstance {
-    pub(crate) id: u32,
     pub(crate) base: BaseTimelineState,
     pub(crate) timeline_type: TimelineType,
     pub(crate) target: TimelineTarget,
-    pub(crate) blend_key: Option<BlendStateKey>,
+    pub(crate) blend_index: Option<usize>,
     pub(crate) timeline_data: Option<TimelineData>,
-    pub(crate) source: AnimationTimelineSource,
+    pub(crate) source: Arc<AnimationTimelineSource>,
     pub(crate) animation_frame_offset: i32,
     pub(crate) animation_duration: f64,
     pub(crate) value_array_kind: ValueArrayKind,
     pub(crate) value_offset: i32,
     pub(crate) value_scale: f64,
     pub(crate) value_count: usize,
-    /// `_current` / `_currentA`+`_currentB` / `rd[0..count]` equivalent.
-    /// Double/Single/Multiple only assign this buffer while `_isTween`
-    /// (`BaseTimelineState.ts:390-397`, `:452-463`, `:516-524`); a non-tween
-    /// frame leaves the previous tween's values untouched. IK reads them
-    /// (`TimelineState.ts:971-972`), so stale data is official behavior.
-    pub(crate) current_values: Vec<f64>,
-    pub(crate) differences: Vec<f64>,
-    pub(crate) results: Vec<f64>,
+    values: TweenBuffers,
     pub(crate) tween_frame: Option<TweenFrameParameters>,
     pub(crate) color_offset: i32,
     pub(crate) deform_count: usize,
@@ -109,18 +106,59 @@ pub(crate) struct TimelineInstance {
     pub(crate) is_pose: bool,
 }
 
+/// One fixed-width allocation for current values, differences and results.
+/// Single/Double/Multiple only refresh current values on tween frames. IK
+/// reads the last tween's values even on a non-tween frame (TimelineState.ts:971).
+#[derive(Debug, Clone, PartialEq)]
+struct TweenBuffers(Box<[f64]>);
+
+impl TweenBuffers {
+    fn new(width: usize) -> Option<Self> {
+        let len = width.checked_mul(3)?;
+        Some(Self(vec![0.0; len].into_boxed_slice()))
+    }
+
+    fn split(&self) -> (&[f64], &[f64], &[f64]) {
+        let width = self.0.len() / 3;
+        let (current, remaining) = self.0.split_at(width);
+        let (differences, results) = remaining.split_at(width);
+        (current, differences, results)
+    }
+
+    fn split_mut(&mut self) -> (&mut [f64], &mut [f64], &mut [f64]) {
+        let width = self.0.len() / 3;
+        let (current, remaining) = self.0.split_at_mut(width);
+        let (differences, results) = remaining.split_at_mut(width);
+        (current, differences, results)
+    }
+}
+
 impl TimelineInstance {
+    pub(crate) fn results(&self) -> &[f64] {
+        self.values.split().2
+    }
+
+    fn current_values(&self) -> &[f64] {
+        self.values.split().0
+    }
+
+    #[cfg(test)]
+    fn differences(&self) -> &[f64] {
+        self.values.split().1
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         timeline_type: TimelineType,
         target: TimelineTarget,
-        blend_key: Option<BlendStateKey>,
+        blend_index: Option<usize>,
         timeline_data: Option<TimelineData>,
-        source: AnimationTimelineSource,
+        source: impl Into<Arc<AnimationTimelineSource>>,
         state: &AnimationState,
         host_armature_data: &ArmatureData,
         display_frame: Option<usize>,
     ) -> Option<Self> {
+        let source = source.into();
         let animation_data = source.animation_data()?;
         let animation_frame_offset = animation_data.frame_offset;
         let animation_duration = animation_data.duration;
@@ -259,11 +297,10 @@ impl TimelineInstance {
             value_count
         };
         Some(Self {
-            id: 0,
             base,
             timeline_type,
             target,
-            blend_key,
+            blend_index,
             is_pose: timeline_data.is_none(),
             timeline_data,
             source,
@@ -273,9 +310,7 @@ impl TimelineInstance {
             value_offset,
             value_scale,
             value_count,
-            current_values: vec![0.0; buffer_size],
-            differences: vec![0.0; buffer_size],
-            results: vec![0.0; buffer_size],
+            values: TweenBuffers::new(buffer_size)?,
             tween_frame: None,
             color_offset: 0,
             deform_count,
@@ -402,14 +437,15 @@ impl TimelineInstance {
                 &root.ir.frame_array,
                 usize::try_from(self.base.frame_offset).ok()? + binary_offset::frame::CURVE_SAMPLES,
             )?;
+            let (current_values, differences, results) = self.values.split_mut();
             for index in 0..self.value_count {
-                let current = *self.current_values.get(index)?;
-                let difference = *self.differences.get(index)?;
+                let current = *current_values.get(index)?;
+                let difference = *differences.get(index)?;
                 let mut result = current + difference * progress;
                 if self.value_array_kind == ValueArrayKind::SlotColor && index < 4 {
                     result *= 0.01;
                 }
-                *self.results.get_mut(index)? = result;
+                *results.get_mut(index)? = result;
             }
             self.base.dirty = true;
         }
@@ -423,20 +459,16 @@ impl TimelineInstance {
                     tween.is_tween = false;
                 }
             }
-            TimelineType::BoneAll => {
+            TimelineType::BoneAll | TimelineType::BoneRotate => {
                 self.base.dirty = false;
-                for index in [2, 3] {
-                    if let Some(value) = self.results.get_mut(index) {
-                        *value = crate::geom::transform::normalize_radian(*value);
-                    }
-                }
-            }
-            TimelineType::BoneRotate => {
-                self.base.dirty = false;
-                for index in [0, 1] {
-                    if let Some(value) = self.results.get_mut(index) {
-                        *value = crate::geom::transform::normalize_radian(*value);
-                    }
+                let first = if self.timeline_type == TimelineType::BoneAll {
+                    2
+                } else {
+                    0
+                };
+                let (_, _, results) = self.values.split_mut();
+                for value in results.iter_mut().skip(first).take(2) {
+                    *value = crate::geom::transform::normalize_radian(*value);
                 }
             }
             _ => self.base.dirty = false,
@@ -495,7 +527,8 @@ impl TimelineInstance {
             && self.tween_frame.is_some_and(|frame| frame.is_tween)
             && self.base.frame_index == self.base.frame_count - 1
         {
-            for difference in self.differences.iter_mut().take(2) {
+            let (_, differences, _) = self.values.split_mut();
+            for difference in differences.iter_mut().take(2) {
                 *difference = crate::geom::transform::normalize_radian(*difference);
             }
         }
@@ -519,6 +552,8 @@ impl TimelineInstance {
             frame_value_index.checked_add(next_index.checked_mul(self.value_count)?)?;
         let is_tween = self.tween_frame.is_some_and(|tween| tween.is_tween);
 
+        let is_multiple = self.is_multiple_value();
+        let (current_values, differences, results) = self.values.split_mut();
         for index in 0..self.value_count {
             let raw_current = match self.value_array_kind {
                 ValueArrayKind::Int => {
@@ -531,7 +566,7 @@ impl TimelineInstance {
             if is_tween {
                 // Single/Double only refresh `_current*` on tween arrivals
                 // (`BaseTimelineState.ts:390-397`, `:452-463`).
-                self.current_values[index] = current;
+                current_values[index] = current;
                 let raw_next = match self.value_array_kind {
                     ValueArrayKind::Int => {
                         f64::from(*root.ir.frame_int_array.get(next_offset + index)?)
@@ -539,7 +574,7 @@ impl TimelineInstance {
                     ValueArrayKind::Float => *root.ir.frame_float_array.get(next_offset + index)?,
                     _ => return None,
                 };
-                self.differences[index] = if self.is_multiple_value() {
+                differences[index] = if is_multiple {
                     // MutilpleValue order: subtract first, then scale
                     // (`BaseTimelineState.ts:522-524`).
                     (raw_next - raw_current) * self.value_scale
@@ -549,7 +584,7 @@ impl TimelineInstance {
                     raw_next * self.value_scale - current
                 };
             } else {
-                self.results[index] = current;
+                results[index] = current;
             }
         }
         Some(())
@@ -592,17 +627,18 @@ impl TimelineInstance {
             color_offset
         };
 
+        let (current_values, differences, results) = self.values.split_mut();
         for index in 0..8 {
             let current = f64::from(*root.ir.color_array.get(color_offset + index)?);
             if is_tween {
                 // SlotColor only fills `_current` for tween frames
                 // (`TimelineState.ts:681-710`).
-                self.current_values[index] = current;
+                current_values[index] = current;
                 let next = f64::from(*root.ir.color_array.get(next_color_offset + index)?);
-                self.differences[index] = next - current;
+                differences[index] = next - current;
             } else {
                 // `TimelineState.ts:711-720`: multipliers *0.01, offsets raw.
-                self.results[index] = if index < 4 { current * 0.01 } else { current };
+                results[index] = if index < 4 { current * 0.01 } else { current };
             }
         }
         self.color_offset = i32::try_from(color_offset).ok()?;
@@ -666,7 +702,7 @@ mod tests {
             timeline.update_values(0.0, 1, 3, Some(action_time(0.5, TimelinePlayState::Play))),
             Some((true, true))
         );
-        assert_eq!(timeline.differences[0], (next - current) * scale);
+        assert_eq!(timeline.differences()[0], (next - current) * scale);
     }
 
     #[test]
@@ -690,7 +726,7 @@ mod tests {
             Some((true, true))
         );
         assert_eq!(
-            timeline.differences[0],
+            timeline.differences()[0],
             -32767.0_f64 * 0.01 - (-32768.0_f64 * 0.01)
         );
     }

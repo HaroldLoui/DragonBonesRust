@@ -115,6 +115,41 @@ fn measure_advance(rig: &common::Rig, frames: usize) -> (usize, usize, f64) {
     (allocs, bytes, elapsed)
 }
 
+// Exclude parsing, assembly, clock registration and cache initialization.
+// The cold sample includes the first evaluation that creates the timeline axes.
+fn measure_playback(rig: &common::Rig, nested: bool) -> (usize, usize) {
+    let (mut factory, idx) = common::build_fixture(rig);
+    let root = factory.root_clock();
+    let clock = if nested {
+        let child = factory.create_clock(0.0);
+        factory.attach_clock(root, child).unwrap();
+        child
+    } else {
+        root
+    };
+    factory.attach_armature(clock, idx).unwrap();
+    let (cold, _) = measure(|| {
+        factory
+            .armature_mut(idx)
+            .animation
+            .goto_and_play_by_time(rig.spec.animation, 0.0, 0)
+            .unwrap();
+        factory.advance_time(DT);
+    });
+    if !nested {
+        factory.set_armature_cache_frame_rate(idx, 24.0);
+    }
+    let mut advance = || {
+        for _ in 0..600 {
+            factory.advance_time(DT);
+        }
+    };
+    advance();
+    let (warm, _) = measure(advance);
+    std::hint::black_box(&factory);
+    (cold, warm)
+}
+
 // Subtract deallocations over this interval to measure live requested heap
 // bytes. Asset parsing and dynamic allocator overhead are outside the metric.
 fn active_bytes_per_instance(rig: &common::Rig) -> usize {
@@ -172,6 +207,17 @@ fn main() {
             adv_b,
             elapsed * 1e6 / 600.0,
             active_bytes_per_instance(&rig)
+        );
+    }
+
+    println!("\n== playback allocations (cold start, then 600 warm frames) ==");
+    for spec in common::RIGS {
+        let rig = common::load_rig(spec);
+        let (first, cached) = measure_playback(&rig, false);
+        let (_, nested) = measure_playback(&rig, true);
+        println!(
+            "{:<14} play+first={first}   cache24/600={cached}   nested_clock/600={nested}",
+            spec.name
         );
     }
 

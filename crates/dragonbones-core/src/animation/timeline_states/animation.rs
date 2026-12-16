@@ -38,7 +38,7 @@ mod tests {
         );
         update(&mut timeline);
         assert!(!timeline.base.dirty);
-        timeline.results
+        timeline.results().to_vec()
     }
 
     #[test]

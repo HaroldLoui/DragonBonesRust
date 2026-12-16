@@ -15,27 +15,11 @@ pub(crate) fn update_action_timeline(
     context: &mut AnimationUpdateCtx<'_>,
     runtime: &mut RuntimeCtx<'_>,
 ) {
-    if timeline.source.animation_data().is_none() {
-        return;
-    }
-    // Borrow the action table from the (shared) animation source instead of
-    // cloning it every frame. `data` is an `Arc`, so this is a refcount bump,
-    // not an allocation; the resulting borrow does not depend on `timeline`.
-    let data = timeline.source.data.clone();
-    let Some(armature) = data.armatures.get(timeline.source.owner_armature.as_str()) else {
-        return;
-    };
-    let actions = armature.actions.as_slice();
-
     let previous_state = timeline.base.play_state;
     let previous_play_times = timeline.base.current_play_times;
     let previous_time = timeline.base.current_time;
     let mut previous_frame_index = timeline.base.frame_index;
-    let play_state_changed = timeline.update_cursor(state, None);
-    if play_state_changed.is_none() {
-        return;
-    }
-    if !play_state_changed.unwrap_or(false) {
+    if timeline.update_cursor(state, None) != Some(true) {
         return;
     }
 
@@ -65,6 +49,12 @@ pub(crate) fn update_action_timeline(
         }
     }
 
+    // The timeline's immutable source was validated on construction.
+    // Borrow after updating the cursor so unchanged frames need no lookup.
+    let Some(armature) = timeline.source.armature_data() else {
+        return;
+    };
+    let actions = armature.actions.as_slice();
     let is_reverse = state.time_scale < 0.0;
     let mut loop_complete_event = if event_active
         && timeline.base.current_play_times != previous_play_times
@@ -402,6 +392,7 @@ mod tests {
             data: Arc::clone(&data),
             owner_armature: "test".to_owned(),
             animation_name: "test".to_owned(),
+            definition: None,
         };
         let config = AnimationConfig {
             pause_fade_in: false,

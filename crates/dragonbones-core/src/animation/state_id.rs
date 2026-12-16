@@ -53,6 +53,11 @@ impl<T> StateArena<T> {
 
         let slot_id =
             u32::try_from(self.slots.len()).map_err(|_| StateArenaError::SlotExhausted)?;
+        // A single looping clip needs just one (large) AnimationState.
+        // Defer allocation until play and avoid the default four-slot growth.
+        if self.slots.is_empty() {
+            self.slots.reserve_exact(1);
+        }
         self.slots.push(StateSlot {
             generation: 0,
             value: Some(value),

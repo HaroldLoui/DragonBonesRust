@@ -23,47 +23,13 @@ pub(crate) fn blend(
         return;
     };
 
-    // Official iterates the full `_deformCount` without clamping
-    // (`TimelineState.ts:555`). Grow first to mirror a JS array write past the
-    // end; out-of-range source reads then become NaN like `undefined * number`.
-    if surface.deform_vertices.len() < timeline.deform_count {
-        surface.deform_vertices.resize(timeline.deform_count, 0.0);
-    }
-    for index in 0..timeline.deform_count {
-        let value = if timeline.timeline_data.is_none() {
-            0.0
-        } else if index < timeline.deform_offset {
-            timeline
-                .source
-                .root_info()
-                .and_then(|root| {
-                    root.ir
-                        .frame_float_array
-                        .get(timeline.same_value_offset + index)
-                })
-                .copied()
-                .unwrap_or(f64::NAN)
-        } else if index < timeline.deform_offset + timeline.value_count {
-            timeline
-                .results
-                .get(index - timeline.deform_offset)
-                .copied()
-                .unwrap_or(f64::NAN)
-        } else {
-            let source_index = timeline.same_value_offset + index - timeline.value_count;
-            timeline
-                .source
-                .root_info()
-                .and_then(|root| root.ir.frame_float_array.get(source_index))
-                .copied()
-                .unwrap_or(f64::NAN)
-        };
-        if blend_dirty > 1 {
-            surface.deform_vertices[index] += value * blend_weight;
-        } else {
-            surface.deform_vertices[index] = value * blend_weight;
-        }
-    }
+    super::deform::blend_vertices(
+        timeline,
+        &mut surface.deform_vertices,
+        timeline.timeline_data.is_none(),
+        blend_weight,
+        blend_dirty,
+    );
 
     if is_blend_dirty || timeline.base.dirty {
         bone.transform_dirty = true;
@@ -137,7 +103,7 @@ mod tests {
             timeline.update_values(0.0, 1, 3, Some(action_time(0.0, TimelinePlayState::Play))),
             Some((true, true))
         );
-        assert_eq!(timeline.results, vec![10.0, 20.0]);
+        assert_eq!(timeline.results(), vec![10.0, 20.0]);
 
         let mut fixture = CtxFixture::new(ArmatureData::default());
         fixture.bones.push(Bone {

@@ -62,6 +62,7 @@ pub(crate) fn source(data: &Arc<DragonBonesData>) -> AnimationTimelineSource {
         data: Arc::clone(data),
         owner_armature: ARMATURE.to_owned(),
         animation_name: ANIMATION.to_owned(),
+        definition: None,
     }
 }
 

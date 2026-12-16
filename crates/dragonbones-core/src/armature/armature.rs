@@ -175,6 +175,9 @@ impl Armature {
         display: DisplayHandle,
     ) -> Self {
         let armature_name = armature_name.into();
+        let model = data.armatures.get(&armature_name);
+        let bone_count = model.map_or(0, |data| data.sorted_bones.len());
+        let slot_count = model.map_or(0, |data| data.sorted_slots.len());
         let mut armature = Self {
             idx,
             data,
@@ -192,17 +195,20 @@ impl Armature {
             cache_frame_index: -1,   // :165
             runtime_cache_frame_rate: 0.0,
             frame_cache: FrameCache::default(),
-            alpha: 1.0,                    // :166
-            global_alpha: 1.0,             // :167
-            bones: Vec::new(),             // :168
-            slots: SlotStorage::default(), // :169
-            constraints: Vec::new(),       // :170
-            actions: Vec::new(),           // :171
-            animation: Animation::new(),   // :173
-            proxy,                         // :174
-            display,                       // :175
-            parent: None,                  // :180
-            clock: None,                   // :116
+            alpha: 1.0,                            // :166
+            global_alpha: 1.0,                     // :167
+            bones: Vec::with_capacity(bone_count), // :168
+            slots: SlotStorage {
+                entries: Vec::with_capacity(slot_count),
+                draw_order: Vec::with_capacity(slot_count),
+            }, // :169
+            constraints: Vec::new(),               // :170
+            actions: Vec::new(),                   // :171
+            animation: Animation::new(),           // :173
+            proxy,                                 // :174
+            display,                               // :175
+            parent: None,                          // :180
+            clock: None,                           // :116
         };
         armature.proxy.db_init(idx); // Armature.ts:288
         armature.animation.init(
@@ -492,7 +498,12 @@ impl Armature {
         self.lock_update = true; // :300 上锁（TS 中 :302/:306 的 warn-return 不解锁——
         // Rust 该两分支不可达，见方法文档偏差）
 
-        let prev_cache_frame_index = self.cache_frame_index; // :311 先存旧缓存帧号
+        // A seek or a new animation can reuse the same numeric frame index.
+        // Invalidate before taking the snapshot used to skip unchanged poses.
+        if self.animation.take_cache_frame_invalidation() {
+            self.cache_frame_index = -1;
+        }
+        let prev_cache_frame_index = self.cache_frame_index;
         // 局部量预取：解构后 `self` 不可用（`cache_frame_rate()` 读 `armature_data()`）
         let cache_frame_rate = self.cache_frame_rate();
         let armature_idx = self.idx;
@@ -538,9 +549,13 @@ impl Armature {
         } = self;
 
         // ---- ② 更新动画（:312-313）----
-        if animation.take_cache_frame_invalidation() {
-            *cache_frame_index = -1;
-        }
+        let mut active_cache = if frame_cache.animations.is_empty() {
+            None
+        } else {
+            animation
+                .cache_animation_name()
+                .and_then(|name| frame_cache.animations.get_mut(name))
+        };
         let fade_events = {
             let mut animation_context = AnimationUpdateCtx {
                 armature_idx,
@@ -551,7 +566,7 @@ impl Armature {
                 constraints,
                 actions,
                 cache_frame_index,
-                frame_cache: Some(frame_cache),
+                frame_cache: active_cache.as_deref(),
                 alpha_dirty,
                 slots_dirty,
                 z_order_dirty,
@@ -678,6 +693,7 @@ impl Armature {
                 );
             }
 
+            let frame = usize::try_from(*cache_frame_index).ok();
             // :347-349 插槽——父骨随槽变化 → 每槽构造一次 SlotUpdateCtx
             for id in draw_order.iter() {
                 let slot = &mut slots[id.index()];
@@ -694,7 +710,19 @@ impl Armature {
                     cache_frame_rate,
                     cache_frames: &mut frame_cache.frames,
                 };
+                let pending = frame.and_then(|index| {
+                    let entry = active_cache.as_deref_mut()?.pending_slot(index, slot)?;
+                    Some((entry, index))
+                });
                 slot.update(*cache_frame_index, &mut slot_ctx, world);
+                if let Some((entry, index)) = pending
+                    && let Some(row) = &slot.cached_frame_indices
+                {
+                    *entry = row[index];
+                }
+            }
+            if let (Some(cache), Some(index)) = (active_cache, frame) {
+                cache.finish_frame(index, bones);
             }
         }
 

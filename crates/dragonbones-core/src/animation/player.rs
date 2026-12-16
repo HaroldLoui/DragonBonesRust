@@ -4,13 +4,15 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 
-use crate::armature::{ArmatureIdx, ArmatureProxy, Bone, Constraint, FrameCache, RuntimeCtx, Slot};
+use crate::armature::{
+    AnimationFrameCache, ArmatureIdx, ArmatureProxy, Bone, Constraint, RuntimeCtx, Slot,
+};
 use crate::core::enums::AnimationFadeOutMode;
 use crate::event::EventObject;
 use crate::model::{AnimationConfig, AnimationData, ArmatureData, DragonBonesData};
 
 use super::animation_state::{AnimationState, FadeEvent, FadeState, SubFadeState};
-use super::blend_state::BlendStates;
+use super::blend_state::BlendTable;
 use super::state_id::{StateArena, StateArenaError, StateId};
 use super::timeline_states::{AnimationTimelineSource, TimelineInstance, TimelineTarget};
 use crate::core::enums::TimelineType;
@@ -26,7 +28,7 @@ pub(crate) struct AnimationUpdateCtx<'a> {
     pub constraints: &'a mut [Constraint],
     pub actions: &'a mut Vec<EventObject>,
     pub cache_frame_index: &'a mut i32,
-    pub frame_cache: Option<&'a mut FrameCache>,
+    pub frame_cache: Option<&'a AnimationFrameCache>,
     pub alpha_dirty: &'a mut bool,
     pub slots_dirty: &'a mut bool,
     pub z_order_dirty: &'a mut bool,
@@ -67,6 +69,50 @@ impl AnimationUpdateCtx<'_> {
     }
 }
 
+/// Factory replacements point at immutable data, including the original IR.
+/// Direct callers of replace_animations can also supply owned definitions.
+#[derive(Clone)]
+enum AnimationBinding {
+    Shared(Arc<AnimationTimelineSource>),
+    Owned(Arc<AnimationData>),
+}
+
+impl AnimationBinding {
+    fn animation_data(&self) -> Option<&AnimationData> {
+        match self {
+            Self::Shared(source) => source.animation_data(),
+            Self::Owned(data) => Some(data),
+        }
+    }
+}
+
+#[derive(Default)]
+struct AnimationOverrides {
+    by_name: IndexMap<String, AnimationBinding>,
+    names: Vec<String>,
+}
+
+impl AnimationOverrides {
+    fn insert(&mut self, name: String, binding: AnimationBinding) {
+        if !self.by_name.contains_key(&name) {
+            self.names.push(name.clone());
+        }
+        self.by_name.insert(name, binding);
+    }
+
+    fn insert_armature(&mut self, data: &Arc<DragonBonesData>, armature: &ArmatureData) {
+        for name in armature.animations.keys() {
+            let source = AnimationTimelineSource {
+                data: Arc::clone(data),
+                owner_armature: armature.name.clone(),
+                animation_name: name.clone(),
+                definition: None,
+            };
+            self.insert(name.clone(), AnimationBinding::Shared(Arc::new(source)));
+        }
+    }
+}
+
 /// Animation player and owner of its state arena.
 pub struct Animation {
     pub armature: Option<ArmatureIdx>,
@@ -78,7 +124,7 @@ pub struct Animation {
     state_ids_scratch: Vec<StateId>,
     last_state: Option<StateId>,
     animation_config: AnimationConfig,
-    blend_states: BlendStates,
+    blend_states: BlendTable,
     /// 父骨架 `playConfig` 新状态创建后请求子骨架同名继承（`Animation.ts:443-452`）。
     /// TODO D-4.36：按 arena 序（父 < 子）在同一帧内排空；仅 `play()` 返回时子状态
     /// 尚未创建。若某子骨架 idx < 父（工厂正常装配不会出现），其本帧已提前推进，
@@ -86,13 +132,13 @@ pub struct Animation {
     pending_child_animations: Vec<String>,
     pub time_scale: f64,
     inherit_time_scale: f64,
+    animations_override: Option<Box<AnimationOverrides>>,
     /// 多状态回收置位（`Animation.ts:239`）；消费点为单状态路径的
     /// `cachedFrameIndices` 挂载（`Animation.ts:204-228`）。
     /// P1-4 已接：`cache_frame_rate > 0` 时 `advance_time_with_context` 把帧表挂到
     /// `bone.cached_frame_indices` / `slot.cached_frame_indices`，由 `armature/bone.rs`
     /// 与 `armature/slot.rs` 的缓存帧分支消费；`cache_frame_rate == 0` 时官方也永不
     /// 消费（`:207`）。
-    animations_override: Option<IndexMap<String, AnimationData>>,
     animation_dirty: bool,
     cache_frame_invalidated: bool,
 }
@@ -108,7 +154,7 @@ impl Default for Animation {
             state_ids_scratch: Vec::new(),
             last_state: None,
             animation_config: AnimationConfig::default(),
-            blend_states: BlendStates::default(),
+            blend_states: BlendTable::default(),
             pending_child_animations: Vec::new(),
             time_scale: 1.0,
             inherit_time_scale: 1.0,
@@ -140,9 +186,12 @@ impl Animation {
         self.armature_name = armature_name.into();
     }
 
-    /// Returns animation names in the source `ArmatureData` insertion order.
+    /// Effective animation names in insertion order, including replacements.
     #[must_use]
     pub fn animation_names(&self) -> &[String] {
+        if let Some(overrides) = &self.animations_override {
+            return &overrides.names;
+        }
         self.armature_data().map_or(&[], |armature_data| {
             armature_data.animation_names.as_slice()
         })
@@ -152,7 +201,7 @@ impl Animation {
     #[must_use]
     pub fn animation_data(&self, name: &str) -> Option<&AnimationData> {
         if let Some(animations) = self.animations_override.as_ref() {
-            return animations.get(name);
+            return animations.by_name.get(name)?.animation_data();
         }
         self.armature_data()?.get_animation(name)
     }
@@ -176,15 +225,36 @@ impl Animation {
         animations: IndexMap<String, AnimationData>,
         is_override: bool,
     ) {
-        if is_override {
-            self.animations_override = Some(animations);
-        } else {
-            let map = self.animations_override.get_or_insert_with(IndexMap::new);
-            for (name, animation) in animations {
-                map.insert(name, animation);
-            }
+        let overrides = self.prepare_overrides(is_override);
+        for (name, animation) in animations {
+            overrides.insert(name, AnimationBinding::Owned(Arc::new(animation)));
         }
+    }
+
+    pub(crate) fn replace_from_armature(
+        &mut self,
+        data: &Arc<DragonBonesData>,
+        armature: &ArmatureData,
+        is_override: bool,
+    ) {
+        let overrides = self.prepare_overrides(is_override);
+        overrides.insert_armature(data, armature);
+    }
+
+    fn prepare_overrides(&mut self, is_override: bool) -> &mut AnimationOverrides {
         self.animation_dirty = true;
+        let initial_merge = self.animations_override.is_none();
+        let overrides = self.animations_override.get_or_insert_with(Box::default);
+        if is_override {
+            overrides.by_name.clear();
+            overrides.names.clear();
+        } else if initial_merge
+            && let Some(data) = &self.data
+            && let Some(host) = data.armatures.get(&self.armature_name)
+        {
+            overrides.insert_armature(data, host);
+        }
+        overrides
     }
 
     fn armature_data(&self) -> Option<&crate::model::ArmatureData> {
@@ -410,6 +480,21 @@ impl Animation {
         fade_events
     }
 
+    /// Only the host's single playing animation can use its per-armature table.
+    /// An animation borrowed from another armature can have the same name and
+    /// a different duration or IR.
+    pub(crate) fn cache_animation_name(&self) -> Option<&str> {
+        let [id] = self.play_order.as_slice() else {
+            return None;
+        };
+        let state = self.states.get(*id)?;
+        let source = &state.action_timeline.as_ref()?.source;
+        (source.definition.is_none()
+            && source.owner_armature == self.armature_name
+            && Arc::ptr_eq(&source.data, self.data.as_ref()?))
+        .then_some(state.animation_name.as_str())
+    }
+
     /// Armature call path, extended with the current target slices for timeline
     /// construction/update. Timeline groups are populated in the timeline task.
     pub(crate) fn advance_time_with_context(
@@ -440,42 +525,18 @@ impl Animation {
         ids.clear();
         ids.extend_from_slice(&self.play_order);
         let state_count = ids.len();
-        let animation_name = ids
-            .first()
-            .and_then(|id| self.states.get(*id))
-            .map(|state| state.animation_name.as_str());
         let cache_frame_rate = if state_count == 1 {
-            animation_name
-                .and_then(|name| {
-                    context
-                        .frame_cache
-                        .as_ref()
-                        .and_then(|cache| cache.animation(name))
-                })
-                .map_or(0.0, |cache| cache.rate)
+            context.frame_cache.map_or(0.0, |cache| cache.rate)
         } else {
             // Animation.ts:250/262：多状态恒传 cacheFrameRate=0，且帧号归 -1。
             *context.cache_frame_index = -1;
             0.0
         };
-        if self.animation_dirty && cache_frame_rate > 0.0 {
-            if let Some(cache) = animation_name.and_then(|name| {
-                context
-                    .frame_cache
-                    .as_deref()
-                    .and_then(|cache| cache.animation(name))
-            }) {
-                for bone in context.bones.iter_mut() {
-                    if let Some(indices) = cache.bone_indices.get(&bone.bone_name) {
-                        bone.cached_frame_indices = Some(indices.clone());
-                    }
-                }
-                for slot in context.slots.iter_mut() {
-                    if let Some(indices) = cache.slot_indices.get(&slot.slot_name) {
-                        slot.cached_frame_indices = Some(indices.clone());
-                    }
-                }
-            }
+        if self.animation_dirty
+            && cache_frame_rate > 0.0
+            && let Some(cache) = context.frame_cache
+        {
+            cache.bind(context.armature_data, context.bones, context.slots);
             self.animation_dirty = false;
         }
         let mut remove = Vec::new();
@@ -698,11 +759,20 @@ impl Animation {
     pub fn play_config(&mut self, config: &mut AnimationConfig) -> Option<StateId> {
         let data = self.data.as_ref()?.clone();
         let armature_data = data.armatures.get(&self.armature_name)?;
-        let animation_source = match self.animations_override.as_ref() {
-            Some(animations) => animations.get(&config.animation),
-            None => armature_data.animations.get(&config.animation),
+        // A local Arc lets normalization, fade-out and child creation mutate the
+        // player without cloning an AnimationData and all of its timeline maps.
+        let binding = self
+            .animations_override
+            .as_ref()
+            .and_then(|overrides| overrides.by_name.get(&config.animation).cloned());
+        let animation_source = match &binding {
+            Some(binding) => binding.animation_data(),
+            None if self.animations_override.is_none() => {
+                armature_data.animations.get(&config.animation)
+            }
+            None => None,
         };
-        let Some(animation_data) = animation_source.cloned() else {
+        let Some(animation_data) = animation_source else {
             log::warn!("non-existent animation `{}`", config.animation);
             return None;
         };
@@ -764,13 +834,20 @@ impl Animation {
         // 即使 StateArena 复用刚释放的槽位，新值也不携带旧 fade/playhead 残留。
         let mut state = AnimationState::default();
         let armature_idx = self.armature?;
-        state.init(armature_idx, &animation_data, config);
-        let source = AnimationTimelineSource {
-            data: Arc::clone(&data),
-            owner_armature: animation_data.parent.clone(),
-            animation_name: animation_data.name.clone(),
+        state.init(armature_idx, animation_data, config);
+        let source = match &binding {
+            Some(AnimationBinding::Shared(source)) => Arc::clone(source),
+            _ => Arc::new(AnimationTimelineSource {
+                data: Arc::clone(&data),
+                owner_armature: animation_data.parent.clone(),
+                animation_name: animation_data.name.clone(),
+                definition: match &binding {
+                    Some(AnimationBinding::Owned(data)) => Some(Arc::clone(data)),
+                    _ => None,
+                },
+            }),
         };
-        let host_armature_data = data.armatures.get(&self.armature_name)?;
+        let host_armature_data = armature_data;
         state.action_timeline = Some(TimelineInstance::new(
             TimelineType::Action,
             TimelineTarget::Armature(armature_idx),
@@ -920,8 +997,9 @@ impl Animation {
     }
 
     fn fade_out_states(&mut self, config: &AnimationConfig) {
-        let ids = self.play_order.clone();
-        for id in ids {
+        // Fading marks states for later removal. The play order is stable here.
+        for index in 0..self.play_order.len() {
+            let id = self.play_order[index];
             let Some(state) = self.states.get(id) else {
                 continue;
             };
@@ -971,35 +1049,24 @@ impl Animation {
                 continue;
             };
             let timeline_type = timeline.timeline_type;
-            // 取走而非克隆结果：这段对每条子动画时间轴每帧都跑，克隆在分配计数里
-            // 表现为每帧数十次分配（方案 B §2.2）。
-            let values = {
-                let Some(parent) = self.states.get_mut(parent_id) else {
-                    return;
-                };
-                std::mem::take(&mut parent.animation_timelines[index].results)
-            };
+            let x = timeline.results().first().copied().unwrap_or(0.0);
+            let y = timeline.results().get(1).copied().unwrap_or(0.0);
             if let Some(child) = self.states.get_mut(child_id)
                 && child.parent == Some(parent_id)
             {
                 match timeline_type {
                     TimelineType::AnimationProgress => {
-                        child.set_current_time(
-                            values.first().copied().unwrap_or(0.0) * child.duration,
-                        );
+                        child.set_current_time(x * child.duration);
                     }
                     TimelineType::AnimationWeight => {
-                        child.set_weight(values.first().copied().unwrap_or(0.0));
+                        child.set_weight(x);
                     }
                     TimelineType::AnimationParameter => {
-                        child.parameter_x = values.first().copied().unwrap_or(0.0);
-                        child.parameter_y = values.get(1).copied().unwrap_or(0.0);
+                        child.parameter_x = x;
+                        child.parameter_y = y;
                     }
                     _ => {}
                 }
-            }
-            if let Some(parent) = self.states.get_mut(parent_id) {
-                parent.animation_timelines[index].results = values;
             }
         }
     }
@@ -1114,8 +1181,9 @@ impl Animation {
         self.animation_dirty
     }
 
-    /// 阶段 6：cacheFrameRate 设置后强制下一帧重新分配 cachedFrameIndices。
+    /// 变更帧率或皮肤后，下一帧重新绑定缓存行并刷新当前姿势。
     pub(crate) fn mark_animation_dirty(&mut self) {
+        self.cache_frame_invalidated = true;
         self.animation_dirty = true;
     }
 }
@@ -1551,7 +1619,7 @@ mod tests {
             constraints: &mut constraints,
             actions: &mut actions,
             cache_frame_index: &mut cache_frame_index,
-            frame_cache: Some(&mut frame_cache),
+            frame_cache: frame_cache.animation("walk"),
             alpha_dirty: &mut alpha_dirty,
             slots_dirty: &mut slots_dirty,
             z_order_dirty: &mut z_order_dirty,
@@ -2135,7 +2203,7 @@ mod tests {
                 z_index_dirty: &mut z_index_dirty,
                 proxy: &mut proxy,
             };
-            let mut blend_states = crate::animation::blend_state::BlendStates::default();
+            let mut blend_states = crate::animation::blend_state::BlendTable::default();
             state.advance_time_with_context(
                 1.0,
                 1.0,
@@ -2255,7 +2323,7 @@ mod tests {
                 constraints: &mut constraints,
                 actions: &mut actions,
                 cache_frame_index: &mut cache_frame_index,
-                frame_cache: Some(&mut frame_cache),
+                frame_cache: frame_cache.animation("walk"),
                 alpha_dirty: &mut alpha_dirty,
                 slots_dirty: &mut slots_dirty,
                 z_order_dirty: &mut z_order_dirty,

@@ -39,8 +39,7 @@ use std::sync::Arc;
 /// Rust 形态与 TS 的差异（均为 D-3.3 名字解析/所有权约束）：
 /// - `data` 存 `Arc<DragonBonesData>`（共享、解析后不可变）；
 /// - `armature: ArmatureData`（对象引用）→ 存 `armature_name`，经 [`Self::armature`] 惰性解析；
-/// - `skin` 存**克隆**：fill ④ 怪癖允许 skin 来自**另一份** DragonBonesData（不改写
-///   `dataName`/`data`，笔记 A.3-④），单纯名字引用覆盖不了跨 data 场景。
+/// - 默认皮肤由 `data` 借用。显式覆盖的皮肤可能来自另一份数据，保留其共享显示对象。
 pub struct BuildArmaturePackage {
     /// TS `dataName`（:1021，初始 `""`；fill ② autoSearch 命中时被改写成实际命中的
     /// key——`_getSlotDisplay` 与递归子骨架都用**改写后**的名字，:130/:138）。
@@ -54,8 +53,7 @@ pub struct BuildArmaturePackage {
     /// TS `armature: ArmatureData`（:1024；`_buildBones/_buildSlots/_buildConstraints`
     /// 全部读 `dataPackage.armature.*`）。
     pub armature_name: String,
-    /// TS `skin: SkinData | null`（:1025，初始 null；fill 成功时**通常**非 null——
-    /// `armatureData.defaultSkin` 自身为 null 时保持 None → `_buildSlots` 180 早退）。
+    /// 显式覆盖的皮肤。None 时从当前骨架借用默认皮肤。
     pub skin: Option<SkinData>,
 }
 
@@ -106,7 +104,7 @@ pub struct BaseFactory {
     /// steady-state `advance_time` does not allocate for clock paths.
     clock_path_scratch: Vec<ClockId>,
     /// Scratch member snapshot for clock traversal (allocation-free steady state).
-    clock_members_scratch: Vec<(usize, MemberToken)>,
+    clock_members_scratch: Vec<Vec<(usize, MemberToken)>>,
     /// 全局事件管理器（JS `_eventManager`）；SOUND double-dispatch target.
     event_manager: Option<Box<dyn EventDispatcher>>,
     /// 子骨架 proxy 工厂。未设置时沿用 `NullArmatureProxy`（与 jsdump
@@ -776,7 +774,7 @@ impl BaseFactory {
         let mut skin: Option<SkinData> = None;
 
         // ④ TS:144-156
-        if !skin_name.is_empty() {
+        if !skin_name.is_empty() && armature_data.default_skin.as_deref() != Some(skin_name) {
             skin = armature_data.get_skin(skin_name).cloned(); // :145
             if skin.is_none() && self.auto_search {
                 // :146（仅 skin 仍 null 时回退）
@@ -796,15 +794,7 @@ impl BaseFactory {
             }
         }
 
-        if skin.is_none() {
-            // TS:158-160 → armatureData.defaultSkin
-            skin = armature_data
-                .default_skin
-                .as_deref()
-                .and_then(|default_name| armature_data.get_skin(default_name))
-                .cloned();
-        }
-
+        // TS:158-160 的默认皮肤回退在 _build_slots 中按需借用。
         Some(BuildArmaturePackage {
             data_name,                                          // TS:138
             texture_atlas_name: texture_atlas_name.to_string(), // TS:139 原样透传
@@ -1429,6 +1419,13 @@ impl BaseFactory {
             }
             replacements.push((slot_index, displays.map(<[_]>::to_vec)));
         }
+        // Skin membership controls slot cache eligibility. Rebind even when
+        // the next tick lands on the same cached frame (e.g. while paused).
+        if !replacements.is_empty() && self.armature(armature_idx).cache_frame_rate() > 0.0 {
+            self.armature_mut(armature_idx)
+                .animation
+                .mark_animation_dirty();
+        }
         let mut success = false;
         for (slot_index, displays) in replacements {
             if let Some(displays) = displays {
@@ -1477,15 +1474,18 @@ impl BaseFactory {
         target_armature_name: &str,
         is_override: bool,
     ) -> bool {
-        let target_data = self
-            .get_armature_data(target_armature_name, db_name)
-            .cloned();
-        let Some(target_data) = target_data else {
+        let Some((data, source_name)) =
+            self.resolve_dragon_bones_data(db_name, target_armature_name)
+        else {
+            return false;
+        };
+        let data = Arc::clone(data);
+        let Some(target_data) = data.get_armature(target_armature_name) else {
             return false;
         };
         self.armature_mut(armature_idx)
             .animation
-            .replace_animations(target_data.animations.clone(), is_override);
+            .replace_from_armature(&data, target_data, is_override);
 
         // 对齐 TS：按目标 skin 的同槽 display 找 child armature data，递归替换。
         let children: Vec<(ArmatureIdx, String)> = {
@@ -1514,7 +1514,7 @@ impl BaseFactory {
                 .collect()
         };
         for (child, name) in children {
-            self.replace_animation(child, db_name, &name, is_override);
+            self.replace_animation(child, &source_name, &name, is_override);
         }
         true
     }
@@ -1591,14 +1591,9 @@ impl BaseFactory {
     /// `slot.rs` DisplayFrame 文档既定）→ **无需**把数据先收集进临时 Vec。
     ///
     /// 要点（与 TS 行行对应）：
-    /// 1. **180-182 早退**：`currentSkin` 或 `defaultSkin` 任一为 null → 整个函数返回，
-    ///    **连 `_buildSlot` 循环都不进**（该 armature 一个槽都不建；能触发的是
-    ///    `armatureData.defaultSkin === null` 的数据）。
-    /// 2. **184-195 合并 = 按槽名整组覆盖**（:193 `skinSlots[k] = displays`，**不是**逐
-    ///    元素 merge）：default 先全拷；current 的同名 key 整组替换（current 覆盖），
-    ///    没出现的槽保留 default。TS `currentSkin !== defaultSkin` 是对象身份短路
-    ///    （纯优化）→ Rust 用**值不等**判定：同对象 ⟹ 克隆值相等 ⟹ 同样跳过；
-    ///    不同对象但内容相等时“整组覆盖等值数组”无行为差异（后续消费方全按值读）。
+    /// 1. **180-182** 无默认皮肤时不构建槽。
+    /// 2. **184-195** 按槽名整组覆盖。显式皮肤缺少该槽才回退到默认皮肤，
+    ///    保留空数组和显式空显示，避免复制默认皮肤或构造临时合并表。
     /// 3. **197-199**：遍历 `sortedSlots`（槽创建序 = 排序序，非 skin 键序）；
     ///    `displayDatas` 按 `slotData.name in skinSlots` 判定。
     /// 4. **202-219 逐帧**：`set_display_frame_count` → `replace_raw_display_data`
@@ -1614,9 +1609,6 @@ impl BaseFactory {
     ///    displayIndex 落 -1，`Slot.update` 提前返回）。
     fn _build_slots(&mut self, data_package: &BuildArmaturePackage, armature: &mut Armature) {
         // TS:178-182 早退（要点 1）
-        let Some(current_skin) = data_package.skin.as_ref() else {
-            return;
-        };
         let armature_data = data_package.armature();
         let Some(default_skin) = armature_data
             .default_skin
@@ -1625,18 +1617,6 @@ impl BaseFactory {
         else {
             return; // TS:179-180 `defaultSkin === null`
         };
-
-        // TS:184-195 skinSlots 合并（要点 2）
-        let mut skin_slots: IndexMap<&str, &[Option<Arc<DisplayData>>]> = IndexMap::new();
-        for (slot_name, displays) in &default_skin.displays {
-            skin_slots.insert(slot_name.as_str(), displays.as_slice()); // :185-188（引用无深拷贝）
-        }
-        if current_skin != default_skin {
-            // :190 TS 对象身份短路 → Rust 值不等（等价性见方法文档要点 2）
-            for (slot_name, displays) in &current_skin.displays {
-                skin_slots.insert(slot_name.as_str(), displays.as_slice()); // :191-194 整组替换
-            }
-        }
 
         // TS:199 `_buildSlot`（三抽象之一）入参所需的图集缩放（见 texture_atlas_scale 文档）
         let texture_atlas_scale =
@@ -1654,7 +1634,11 @@ impl BaseFactory {
             };
 
             // TS:198 `slotData.name in skinSlots ? skinSlots[slotData.name] : null`
-            let display_datas = skin_slots.get(slot_name.as_str()).copied();
+            let display_datas = data_package
+                .skin
+                .as_ref()
+                .and_then(|skin| skin.get_displays(slot_name))
+                .or_else(|| default_skin.get_displays(slot_name));
 
             // TS:199 `_buildSlot(...)`——NullFactory `new NullSlot` + `s.init(..., {}, {})`
             // （笔记 A.12）→ Rust `Slot::new` + NullSlotAdapter 内联（文件尾 TODO 阶段7）
@@ -2139,9 +2123,9 @@ impl BaseFactory {
         member_time: f64,
         mut advance: impl FnMut(&mut Self, AnimatableHandle, f64),
     ) -> Result<(), ClockError> {
-        let mut snapshot = std::mem::take(&mut self.clock_members_scratch);
+        let mut snapshot = self.clock_members_scratch.pop().unwrap_or_default();
         let Some(clock) = self.clocks.get(clock_id) else {
-            self.clock_members_scratch = snapshot;
+            self.clock_members_scratch.push(snapshot);
             return Err(ClockError::InvalidClockId);
         };
         clock.member_snapshot_into(&mut snapshot);
@@ -2159,7 +2143,7 @@ impl BaseFactory {
         if let Some(clock) = self.clocks.get_mut(clock_id) {
             clock.compact();
         }
-        self.clock_members_scratch = snapshot;
+        self.clock_members_scratch.push(snapshot);
         Ok(())
     }
 

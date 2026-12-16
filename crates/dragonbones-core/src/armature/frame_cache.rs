@@ -6,6 +6,9 @@
 //! - `animations`：每个 AnimationData 的 `cachedFrames: bool[]` 与 bone/slot 索引表（初值 -1）。
 
 use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::{Bone, Slot};
 
 use crate::geom::Matrix;
 use crate::geom::transform::Transform;
@@ -17,6 +20,80 @@ pub struct AnimationFrameCache {
     pub bone_indices: HashMap<String, Vec<i32>>,
     pub slot_indices: HashMap<String, Vec<i32>>,
     pub rate: f64,
+}
+
+impl AnimationFrameCache {
+    // The public per-target rows are fast, directly indexed views of the active
+    // animation. Refresh them only on a rebind, reusing their existing capacity.
+    pub(crate) fn bind(&self, host: &ArmatureData, bones: &mut [Bone], slots: &mut [Slot]) {
+        fn bind_row(active: &mut Option<Vec<i32>>, source: Option<&Vec<i32>>) {
+            if let Some(row) = source {
+                active.get_or_insert_with(Vec::new).clone_from(row);
+            } else {
+                *active = None;
+            }
+        }
+
+        for bone in bones {
+            bind_row(
+                &mut bone.cached_frame_indices,
+                self.bone_indices.get(&bone.bone_name),
+            );
+        }
+        let default_skin = host
+            .default_skin
+            .as_deref()
+            .and_then(|name| host.get_skin(name));
+        for slot in slots {
+            // Animation.ts:211-225 checks identity, including when another
+            // data set exports a skin and display with exactly the same names.
+            let first = slot
+                .display_frames
+                .first()
+                .and_then(|frame| frame.raw_display_data.as_ref());
+            let from_default = first.zip(default_skin).is_some_and(|(raw, skin)| {
+                skin.get_displays(&slot.slot_name).is_some_and(|displays| {
+                    displays
+                        .iter()
+                        .flatten()
+                        .any(|display| Arc::ptr_eq(raw, display))
+                })
+            });
+            let row = if from_default {
+                self.slot_indices.get(&slot.slot_name)
+            } else {
+                None
+            };
+            bind_row(&mut slot.cached_frame_indices, row);
+        }
+    }
+
+    // Only a miss can change an offset. A slot can miss even on a bone-cache
+    // hit (e.g. the default skin was restored after the frame was cached).
+    pub(super) fn pending_slot(&mut self, index: usize, slot: &Slot) -> Option<&mut i32> {
+        if *slot.cached_frame_indices.as_ref()?.get(index)? >= 0 {
+            return None;
+        }
+        self.slot_indices.get_mut(&slot.slot_name)?.get_mut(index)
+    }
+
+    // Publish the hit bit only after all offsets have been written back.
+    pub(super) fn finish_frame(&mut self, index: usize, bones: &[Bone]) {
+        let Some(false) = self.cached_frames.get(index) else {
+            return;
+        };
+        for bone in bones {
+            if let Some(offset) = bone
+                .cached_frame_indices
+                .as_ref()
+                .and_then(|row| row.get(index))
+                && let Some(row) = self.bone_indices.get_mut(&bone.bone_name)
+            {
+                row[index] = *offset;
+            }
+        }
+        self.cached_frames[index] = true;
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -38,8 +115,9 @@ impl FrameCache {
             let count = (cache_rate * animation.duration).ceil() as usize + 1;
             let mut cache = AnimationFrameCache {
                 cached_frames: vec![false; count],
+                bone_indices: HashMap::with_capacity(armature_data.sorted_bones.len()),
+                slot_indices: HashMap::with_capacity(armature_data.sorted_slots.len()),
                 rate: cache_rate,
-                ..Default::default()
             };
             for bone in &armature_data.sorted_bones {
                 cache.bone_indices.insert(bone.clone(), vec![-1; count]);
