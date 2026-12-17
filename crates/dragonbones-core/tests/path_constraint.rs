@@ -108,3 +108,41 @@ fn path_constraint_pose_matches_js_golden() {
         }
     }
 }
+
+#[test]
+fn closed_constant_speed_path_stays_finite() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/synthetic");
+    let read = |name: &str| read_value(&root.join(name));
+    let mut ske = read("path/path_ske.json");
+    let display = &mut ske["armature"][0]["skin"][0]["slot"][0]["display"][0];
+    display["closed"] = true.into();
+    display["vertices"].as_array_mut().unwrap().truncate(24);
+    let mut f = BaseFactory::new();
+    f.parse_dragon_bones_data(&ske, "p").unwrap();
+    assert!(f.parse_texture_atlas_data(&read("synthetic_tex.json"), "p"));
+    let id = f
+        .build_armature(
+            "path_fixture",
+            "p",
+            "",
+            "p",
+            Box::new(NullArmatureProxy::new()),
+        )
+        .unwrap();
+    f.attach_armature(f.root_clock(), id).unwrap();
+    f.armature_mut(id)
+        .animation
+        .goto_and_play_by_time("idle", 0.0, 0)
+        .unwrap();
+    for _ in 0..72 {
+        f.advance_time(1.0 / 24.0);
+        for b in &f.armature(id).bones {
+            let m = &b.global_transform_matrix;
+            assert!(
+                [m.a, m.b, m.c, m.d, m.tx, m.ty]
+                    .iter()
+                    .all(|v| v.is_finite())
+            );
+        }
+    }
+}
