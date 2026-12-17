@@ -1,8 +1,11 @@
 //! 对齐 `model/ArmatureData.ts`（`ArmatureData` + `BoneData`/`SurfaceData` + `SlotData`）。
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
+use rustc_hash::FxHashMap;
 
 use crate::core::enums::{ArmatureType, BlendMode, BoneType};
 use crate::geom::color::ColorTransform;
@@ -191,55 +194,90 @@ impl Default for ArmatureData {
 impl ArmatureData {
     /// 对齐 `ArmatureData.sortBones`（环形游标 + 等约束/等父先入的拓扑排序）。
     ///
-    /// TS 在非法（含环）数据下会死循环，这里加入防御性上界，仅在非法数据时提前退出。
+    /// 按原始顺序和可进入的轮次排序。循环依赖、目标缺失的骨骼保留原有的跳过行为。
     pub fn sort_bones(&mut self) {
         let total = self.sorted_bones.len();
         if total == 0 {
             return;
         }
 
-        let sort_helper = self.sorted_bones.clone();
-        let mut index = 0usize;
-        let mut count = 0usize;
-        self.sorted_bones.clear();
-
-        let mut iterations = 0usize;
-        let max_iterations = total * total + total;
-        while count < total {
-            if iterations >= max_iterations {
-                break;
+        // Keep the common already-sorted case linear and leave the original
+        // strings in place. BoneData insertion order need not be topology order.
+        let mut indices = FxHashMap::with_capacity_and_hasher(total, Default::default());
+        let mut ordered = true;
+        for (index, name) in self.sorted_bones.iter().enumerate() {
+            if ordered
+                && let Some(parent) = self.bones.get(name).and_then(|bone| bone.parent.as_deref())
+            {
+                ordered = indices.contains_key(parent);
             }
-            iterations += 1;
+            indices.entry(name.as_str()).or_insert(index);
+        }
+        if ordered
+            && indices.len() == total
+            && self.constraints.values().all(|constraint| {
+                indices.get(constraint.root.as_str()).is_none_or(|root| {
+                    indices
+                        .get(constraint.target.as_str())
+                        .is_some_and(|target| target < root)
+                })
+            })
+        {
+            return;
+        }
 
-            let bone = sort_helper[index].clone();
-            index += 1;
-            if index >= total {
-                index = 0;
+        // Each dependency contributes one incoming edge. Per-node lists are
+        // linked by indices into a single contiguous edge buffer.
+        let mut pending = vec![0usize; total];
+        let mut first_edge = vec![None; total];
+        let mut edges = Vec::with_capacity(total + self.constraints.len());
+        let mut wait_for = |child: usize, dependency: &str| {
+            pending[child] += 1;
+            if let Some(&parent) = indices.get(dependency) {
+                let previous = first_edge[parent].replace(edges.len());
+                edges.push((child, previous));
             }
-
-            if self.sorted_bones.contains(&bone) {
-                continue; // Wait self.
+        };
+        for (i, name) in self.sorted_bones.iter().enumerate() {
+            if let Some(parent) = self.bones.get(name).and_then(|bone| bone.parent.as_deref()) {
+                wait_for(i, parent);
             }
-
-            let mut wait_constraint = false;
-            for constraint in self.constraints.values() {
-                if constraint.root == bone && !self.sorted_bones.contains(&constraint.target) {
-                    wait_constraint = true;
-                    break;
+        }
+        for constraint in self.constraints.values() {
+            if let Some(&root) = indices.get(constraint.root.as_str()) {
+                wait_for(root, &constraint.target);
+            }
+        }
+        // add_bone normally rejects duplicate names. A caller can also edit
+        // sorted_bones directly, in which case emit each name only once.
+        if indices.len() != total {
+            for (i, name) in self.sorted_bones.iter().enumerate() {
+                if indices[name.as_str()] != i {
+                    pending[i] += 1;
                 }
             }
-            if wait_constraint {
-                continue; // Wait constraint.
+        }
+        let mut ready = BinaryHeap::with_capacity(total);
+        for (index, &count) in pending.iter().enumerate() {
+            if count == 0 {
+                ready.push(Reverse((0usize, index)));
             }
-
-            if let Some(parent) = self.bones.get(&bone).and_then(|data| data.parent.clone())
-                && !self.sorted_bones.contains(&parent)
-            {
-                continue; // Wait parent.
+        }
+        let mut names = std::mem::take(&mut self.sorted_bones);
+        self.sorted_bones.reserve_exact(total);
+        // Maintain original cyclic scan order. Nodes before the cursor become
+        // eligible on the next pass. Missing targets and cycles stay blocked.
+        while let Some(Reverse((pass, index))) = ready.pop() {
+            self.sorted_bones.push(std::mem::take(&mut names[index]));
+            let mut cursor = first_edge[index];
+            while let Some(edge) = cursor {
+                let (child, next) = edges[edge];
+                cursor = next;
+                pending[child] -= 1;
+                if pending[child] == 0 {
+                    ready.push(Reverse((pass + usize::from(child < index), child)));
+                }
             }
-
-            self.sorted_bones.push(bone);
-            count += 1;
         }
     }
 

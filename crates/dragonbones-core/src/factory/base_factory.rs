@@ -18,8 +18,8 @@ use crate::animation::world_clock::{
     AnimatableHandle, ClockArena, ClockError, ClockId, MemberToken, WorldClock, wall_clock_seconds,
 };
 use crate::armature::{
-    Armature, ArmatureIdx, ArmatureProxy, Bone, Constraint, DisplayHandle, NullArmatureProxy,
-    NullSlotAdapter, RuntimeCtx, RuntimeCtxError, Slot, SlotIdx,
+    Armature, ArmatureIdx, ArmatureProxy, Bone, BoneIdx, Constraint, DisplayHandle,
+    NullArmatureProxy, NullSlotAdapter, RuntimeCtx, RuntimeCtxError, Slot, SlotIdx,
 };
 use crate::core::enums::ConstraintType;
 use crate::event::{EventDispatcher, EventObject};
@@ -29,6 +29,7 @@ use crate::model::{
 };
 use crate::parser::ObjectDataParser;
 use indexmap::IndexMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -1530,9 +1531,17 @@ impl BaseFactory {
     /// - TS:170 按 `boneData.type` 选池对象 `Bone`/`Surface`——Rust 单 `Bone` 结构 +
     ///   [`Bone::init`] 内按 `BoneKind` 分派 Surface 载荷（bone.rs 既定）。
     /// - TS 无 add 调用（注册在 `Bone.init` 内 TS:358 `_addBone`）→ Rust 刻意差异：
-    ///   `init` 不 push（只预置 idx），显式 `armature.add_bone`（bone.rs 方法文档，二选一）。
-    fn _build_bones(&self, data_package: &BuildArmaturePackage, armature: &mut Armature) {
+    ///   本函数借助构建时的名称索引完成去重，按拓扑序直接追加。
+    fn _build_bones<'a>(
+        &self,
+        data_package: &'a BuildArmaturePackage,
+        armature: &mut Armature,
+    ) -> FxHashMap<&'a str, BoneIdx> {
         let armature_data = data_package.armature(); // TS:169 dataPackage.armature.sortedBones
+        let mut resolved = FxHashMap::with_capacity_and_hasher(
+            armature_data.sorted_bones.len(),
+            Default::default(),
+        );
         for bone_name in &armature_data.sorted_bones {
             let Some(bone_data) = armature_data.bones.get(bone_name) else {
                 // sorted_bones 由 addBone/sortBones 维护 → 正常必命中（防御）
@@ -1542,10 +1551,27 @@ impl BaseFactory {
                 );
                 continue;
             };
-            let mut bone = Bone::default(); // TS:170 借池对象（Rust：Default = _onClear 复位态）
-            bone.init(bone_data, armature.idx, &armature.bones); // TS:171（不 push，idx 预置）
-            armature.add_bone(bone); // TS:358 `_addBone` → Rust 显式 push
+            let parent = bone_data
+                .parent
+                .as_deref()
+                .and_then(|s| resolved.get(s))
+                .copied();
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                resolved.entry(bone_data.name.as_str())
+            {
+                let mut bone = Bone::default();
+                bone.init_resolved(bone_data, armature.idx, &armature.bones, parent);
+                entry.insert(bone.idx);
+                armature.bones.push(bone);
+            } else {
+                log::warn!(
+                    "duplicate bone `{}` in armature `{}`",
+                    bone_data.name,
+                    armature.armature_name
+                );
+            }
         }
+        resolved
     }
 
     /// 对齐 `_buildConstraints(dataPackage, armature)`（BaseFactory.ts:226-252）。
@@ -1607,7 +1633,12 @@ impl BaseFactory {
     ///    （不是 force——笔记 A.5-9 行号勘误）：先同步 `_animationDisplayIndex` 并以其
     ///    作去重闸，再 clamp（`displayFrames` 长度 0 → 恒 -1，即“槽不在任何皮肤”时
     ///    displayIndex 落 -1，`Slot.update` 提前返回）。
-    fn _build_slots(&mut self, data_package: &BuildArmaturePackage, armature: &mut Armature) {
+    fn _build_slots(
+        &mut self,
+        data_package: &BuildArmaturePackage,
+        armature: &mut Armature,
+        bone_indices: &FxHashMap<&str, BoneIdx>,
+    ) {
         // TS:178-182 早退（要点 1）
         let armature_data = data_package.armature();
         let Some(default_skin) = armature_data
@@ -1622,15 +1653,30 @@ impl BaseFactory {
         let texture_atlas_scale =
             self.texture_atlas_scale(&data_package.texture_atlas_name, &data_package.data_name);
 
-        // TS:197 遍历 sortedSlots
-        for slot_name in &armature_data.sorted_slots {
-            let Some(slot_data) = armature_data.slots.get(slot_name) else {
-                // sorted_slots 由 addSlot 维护 → 正常必命中（防御）
-                log::warn!(
-                    "slot `{}` in sortedSlots missing from slots map (BaseFactory.ts:197)",
-                    slot_name
-                );
-                continue;
+        // add_slot appends unique entries in model order. Avoid hashing every
+        // slot twice on the usual path, but honor explicitly reordered data.
+        let in_order = armature_data
+            .sorted_slots
+            .iter()
+            .eq(armature_data.slots.keys());
+        let mut seen = FxHashSet::default();
+        for (index, slot_name) in armature_data.sorted_slots.iter().enumerate() {
+            let slot_data = if in_order {
+                &armature_data.slots[index]
+            } else {
+                let Some(slot) = armature_data.slots.get(slot_name) else {
+                    log::warn!("slot `{slot_name}` in sortedSlots missing from slots map");
+                    continue;
+                };
+                if !seen.insert(slot.name.as_str()) {
+                    log::warn!(
+                        "duplicate slot `{}` in armature `{}`",
+                        slot.name,
+                        armature.armature_name
+                    );
+                    continue;
+                }
+                slot
             };
 
             // TS:198 `slotData.name in skinSlots ? skinSlots[slotData.name] : null`
@@ -1640,26 +1686,17 @@ impl BaseFactory {
                 .and_then(|skin| skin.get_displays(slot_name))
                 .or_else(|| default_skin.get_displays(slot_name));
 
-            // TS:199 `_buildSlot(...)`——NullFactory `new NullSlot` + `s.init(..., {}, {})`
-            // （笔记 A.12）→ Rust `Slot::new` + NullSlotAdapter 内联（文件尾 TODO 阶段7）
-            let slot = Slot::new(
+            let mut slot = Slot::default();
+            slot.init_resolved(
                 slot_data,
                 armature,
+                bone_indices.get(slot_data.parent.as_str()).copied(),
                 texture_atlas_scale,
-                DisplayHandle::Raw, // 对应 jsdump NullSlot 的 raw 显示占位
-                DisplayHandle::Mesh,
+                (DisplayHandle::Raw, DisplayHandle::Mesh),
                 Box::new(NullSlotAdapter),
             );
-            let slot_idx = slot.idx; // `Slot::init` 预置（= push 后的下标）
-            armature.add_slot(slot); // TS:665 `armature._addSlot(this)`（init 内）→ Rust 显式 push
-            if !armature
-                .slots
-                .last()
-                .is_some_and(|pushed| pushed.idx == slot_idx)
-            {
-                // add_slot 拒绝重名（防御；sortedSlots 正常无重复 → 极少触发）
-                continue;
-            }
+            let slot_idx = slot.idx;
+            armature.slots.push(slot);
 
             if let Some(display_datas) = display_datas {
                 // Slot identities index creation-order storage.
@@ -1966,8 +2003,8 @@ impl BaseFactory {
         armature.texture_atlas_name = data_package.texture_atlas_name.clone();
 
         // TS:709-711 固定顺序
-        self._build_bones(&data_package, &mut armature);
-        self._build_slots(&data_package, &mut armature);
+        let bone_indices = self._build_bones(&data_package, &mut armature);
+        self._build_slots(&data_package, &mut armature, &bone_indices);
         self._build_constraints(&data_package, &mut armature);
 
         // TS:712-713（F3.11：先 invalidUpdate(null, true) 再 advanceTime(0.0)，

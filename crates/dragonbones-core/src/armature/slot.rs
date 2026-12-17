@@ -542,6 +542,25 @@ impl Slot {
         mesh_display: DisplayHandle,
         adapter: Box<dyn SlotRenderAdapter>,
     ) {
+        self.init_resolved(
+            slot_data,
+            armature,
+            armature.get_bone(&slot_data.parent),
+            texture_atlas_scale,
+            (raw_display, mesh_display),
+            adapter,
+        );
+    }
+
+    pub(crate) fn init_resolved(
+        &mut self,
+        slot_data: &SlotData,
+        armature: &Armature,
+        slot_parent: Option<BoneIdx>,
+        texture_atlas_scale: f64,
+        (raw_display, mesh_display): (DisplayHandle, DisplayHandle),
+        adapter: Box<dyn SlotRenderAdapter>,
+    ) {
         // :640 幂等：`if (this._slotData !== null) return;`
         // 判定用 `slot_name`（`_slotData` 的缓存，D-3.3）而非 `base.armature`：
         // `on_clear` 复位 `base`（:262 super._onClear）**且** :319 `_slotData = null`
@@ -572,7 +591,6 @@ impl Slot {
 
         // :655-663
         self.base.armature = Some(armature.idx); // :655
-        let slot_parent = armature.get_bone(&slot_data.parent); // :656 按名字查父骨
         if let Some(slot_parent) = slot_parent {
             self.parent = slot_parent; // :659
         } else {
