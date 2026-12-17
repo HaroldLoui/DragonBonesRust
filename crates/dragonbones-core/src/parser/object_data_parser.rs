@@ -146,8 +146,8 @@ pub struct ObjectDataParser {
     deform_weight: Option<WeightData>,
     deform_mesh_name: Option<String>,
 
-    raw_texture_atlases: Option<Vec<Value>>,
-    raw_texture_atlas_index: usize,
+    // Owned pages awaiting a null-input atlas call for the current asset.
+    raw_texture_atlases: std::vec::IntoIter<Value>,
 
     /// dbbin 模式：`Some` 时 `parse_array/parse_animation/parse_geometry` 走二进制分支。
     binary: Option<Vec<u8>>,
@@ -201,8 +201,7 @@ impl ObjectDataParser {
             deform_offset: 0,
             deform_weight: None,
             deform_mesh_name: None,
-            raw_texture_atlases: None,
-            raw_texture_atlas_index: 0,
+            raw_texture_atlases: Default::default(),
             binary: None,
         }
     }
@@ -304,6 +303,7 @@ impl ObjectDataParser {
 
     /// 对齐 `ObjectDataParser.parseDragonBonesData`（JSON 路径）。
     pub fn parse_dragon_bones_data(&mut self, raw: &Value, scale: f64) -> Option<DragonBonesData> {
+        self.raw_texture_atlases = Default::default();
         self.binary = None;
         self.parse_dragon_bones_data_impl(raw, scale)
     }
@@ -316,6 +316,7 @@ impl ObjectDataParser {
         bytes: &[u8],
         scale: f64,
     ) -> Option<DragonBonesData> {
+        self.raw_texture_atlases = Default::default();
         // Keep one owner for each decoded array through parsing and into IR.
         let binary = BinaryArrays::decode(bytes)?;
         let header = binary.header;
@@ -412,9 +413,12 @@ impl ObjectDataParser {
         // TS:2336-2338：返回前**无条件**捕获内嵌 `textureAtlas`（armature 键在否无关）。
         // 漏掉这条 → BaseFactory::parse_dragon_bones_data 的内嵌图集 while 循环
         // （BaseFactory.ts:357-366）首圈即 break，含内嵌图集的 ske 图集静默丢失。
-        if has_key(raw, TEXTURE_ATLAS) {
-            self.raw_texture_atlases = raw[TEXTURE_ATLAS].as_array().cloned();
-        }
+        self.raw_texture_atlases = raw
+            .get(TEXTURE_ATLAS)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter();
         out
     }
 
@@ -425,21 +429,22 @@ impl ObjectDataParser {
         texture_atlas_data: &mut TextureAtlasData,
         scale: f64,
     ) -> bool {
-        if raw.is_null() {
-            if let Some(list) = self.raw_texture_atlases.clone()
-                && self.raw_texture_atlas_index < list.len()
-            {
-                let item = list[self.raw_texture_atlas_index].clone();
-                self.raw_texture_atlas_index += 1;
-                let ok = self.parse_texture_atlas_data(&item, texture_atlas_data, scale);
-                if self.raw_texture_atlas_index >= list.len() {
-                    self.raw_texture_atlas_index = 0;
-                    self.raw_texture_atlases = None;
-                }
-                return ok;
+        let embedded;
+        let raw = if raw.is_null() {
+            embedded = self
+                .raw_texture_atlases
+                .by_ref()
+                .find(|page| !page.is_null());
+            if self.raw_texture_atlases.len() == 0 {
+                self.raw_texture_atlases = Default::default();
             }
-            return false;
-        }
+            let Some(page) = embedded.as_ref() else {
+                return false;
+            };
+            page
+        } else {
+            raw
+        };
 
         texture_atlas_data.width = get_number(raw, WIDTH, 0.0);
         texture_atlas_data.height = get_number(raw, HEIGHT, 0.0);
