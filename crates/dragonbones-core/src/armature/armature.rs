@@ -450,7 +450,7 @@ impl Armature {
         draw_order: &[SlotIdx],
         world: &mut RuntimeCtx<'_>,
     ) {
-        for animation_name in animation.take_child_animation_requests() {
+        for animation_name in animation.drain_child_requests() {
             for id in draw_order {
                 let slot = &slots[id.index()];
                 let Some(child_idx) = slot.child_armature else {

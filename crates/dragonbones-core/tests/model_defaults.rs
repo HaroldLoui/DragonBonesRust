@@ -85,6 +85,19 @@ fn animation_config_copy_from_copies_every_field_and_bone_mask() {
     target.copy_from(&source);
 
     assert_eq!(target, source);
+
+    let capacities = |config: &AnimationConfig| {
+        [
+            config.name.capacity(),
+            config.animation.capacity(),
+            config.group.capacity(),
+            config.bone_mask.capacity(),
+        ]
+    };
+    let before = capacities(&target);
+    target.clear();
+    assert_eq!(target, AnimationConfig::default());
+    assert_eq!(capacities(&target), before);
 }
 
 #[test]

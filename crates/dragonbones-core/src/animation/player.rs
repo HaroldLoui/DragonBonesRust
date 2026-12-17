@@ -372,7 +372,7 @@ impl Animation {
     /// Clears active states and reusable config while retaining armature/data bindings.
     /// This matches `Animation.reset()` and is not a full `_onClear`.
     pub fn reset(&mut self) {
-        let _ = self.states.clear();
+        self.states.clear();
         self.play_order.clear();
         self.last_state = None;
         self.pending_child_animations.clear();
@@ -601,7 +601,9 @@ impl Animation {
         config.reset_to_pose = true;
         config.play_times = play_times;
         config.fade_in_time = 0.0;
-        config.animation = animation_name.unwrap_or("").to_owned();
+        animation_name
+            .unwrap_or("")
+            .clone_into(&mut config.animation);
 
         let result = if !config.animation.is_empty() {
             self.play_config(&mut config)
@@ -610,7 +612,7 @@ impl Animation {
                 .armature_data()
                 .and_then(|armature| armature.default_animation.as_deref())
             {
-                config.animation = default_animation.to_owned();
+                default_animation.clone_into(&mut config.animation);
                 self.play_config(&mut config)
             } else {
                 None
@@ -664,8 +666,8 @@ impl Animation {
         config.play_times = play_times;
         config.layer = layer;
         config.fade_in_time = fade_in_time;
-        config.animation = animation_name.to_owned();
-        config.group = group.unwrap_or("").to_owned();
+        animation_name.clone_into(&mut config.animation);
+        group.unwrap_or("").clone_into(&mut config.group);
         let result = self.play_config(&mut config);
         self.animation_config = config;
         result
@@ -683,7 +685,7 @@ impl Animation {
         config.play_times = play_times;
         config.position = time;
         config.fade_in_time = 0.0;
-        config.animation = animation_name.to_owned();
+        animation_name.clone_into(&mut config.animation);
         let state = self.play_config(&mut config);
         self.animation_config = config;
         state
@@ -700,7 +702,7 @@ impl Animation {
         config.reset_to_pose = true;
         config.play_times = play_times;
         config.fade_in_time = 0.0;
-        config.animation = animation_name.to_owned();
+        animation_name.clone_into(&mut config.animation);
         if let Some(animation) = self.animation_data(animation_name) {
             config.position = if animation.frame_count > 0 {
                 animation.duration * f64::from(frame) / f64::from(animation.frame_count)
@@ -724,7 +726,7 @@ impl Animation {
         config.reset_to_pose = true;
         config.play_times = play_times;
         config.fade_in_time = 0.0;
-        config.animation = animation_name.to_owned();
+        animation_name.clone_into(&mut config.animation);
         if let Some(animation) = self.animation_data(animation_name) {
             config.position = animation.duration * if progress > 0.0 { progress } else { 0.0 };
         }
@@ -1021,7 +1023,7 @@ impl Animation {
         }
     }
 
-    fn child_state_ids(&self, id: StateId) -> Vec<StateId> {
+    fn child_state_ids(&self, id: StateId) -> impl Iterator<Item = StateId> + '_ {
         self.states
             .get(id)
             .into_iter()
@@ -1030,7 +1032,6 @@ impl Animation {
                 TimelineTarget::AnimationState(child) => Some(child),
                 _ => None,
             })
-            .collect()
     }
 
     fn apply_animation_timeline_results(&mut self, parent_id: StateId) {
@@ -1077,43 +1078,31 @@ impl Animation {
         fade_out_time: f64,
         pause_playhead: bool,
     ) {
-        let mut pending = vec![(root, fade_out_time, pause_playhead)];
-        let mut visited = std::collections::HashSet::new();
-        while let Some((id, time, pause)) = pending.pop() {
-            if !visited.insert(id) {
-                continue;
-            }
-            let children = self.child_state_ids(id);
-            let began_fade_out = self
-                .states
-                .get_mut(id)
-                .is_some_and(|state| state.fade_out(time, pause));
-            // AnimationState.ts:1153-1158：子状态 999999 淡出只在父状态本次
-            // 真正进入淡出 else 分支时执行；root 被 :1120-1123 guard 忽略则不得级联。
-            if began_fade_out {
-                pending.extend(children.into_iter().map(|child| (child, 999_999.0, true)));
-            }
+        // AnimationState.ts:1153-1158 only cascades when the parent first
+        // enters fade-out. Retiming an existing fade leaves children alone.
+        if self
+            .states
+            .get_mut(root)
+            .is_some_and(|state| state.fade_out(fade_out_time, pause_playhead))
+        {
+            self.fade_out_children(root);
         }
     }
 
     fn fade_out_children(&mut self, parent: StateId) {
-        let mut pending: Vec<_> = self
-            .child_state_ids(parent)
-            .into_iter()
-            .map(|child| (child, 999_999.0, true))
-            .collect();
+        let mut pending: Vec<_> = self.child_state_ids(parent).collect();
+        if pending.is_empty() {
+            return;
+        }
         let mut visited = std::collections::HashSet::from([parent]);
-        while let Some((id, time, pause)) = pending.pop() {
-            if !visited.insert(id) {
-                continue;
-            }
-            let children = self.child_state_ids(id);
-            let began_fade_out = self
-                .states
-                .get_mut(id)
-                .is_some_and(|state| state.fade_out(time, pause));
-            if began_fade_out {
-                pending.extend(children.into_iter().map(|child| (child, 999_999.0, true)));
+        while let Some(id) = pending.pop() {
+            if visited.insert(id)
+                && self
+                    .states
+                    .get_mut(id)
+                    .is_some_and(|state| state.fade_out(999_999.0, true))
+            {
+                pending.extend(self.child_state_ids(id));
             }
         }
     }
@@ -1127,7 +1116,7 @@ impl Animation {
                 state.stop();
             }
         } else {
-            for id in self.play_order.clone() {
+            for &id in &self.play_order {
                 if let Some(state) = self.states.get_mut(id) {
                     state.stop();
                 }
@@ -1158,6 +1147,11 @@ impl Animation {
     /// advance 内排空的子 `fade_in` 会在**同一帧**稍后轮到子骨架时生效；只有 `play()`
     /// 返回那一刻子状态尚未创建（请求已入队）。若外部替换子显示得到 idx 更小的子骨架，
     /// 子骨架在本帧已提前推进，则子状态会晚一帧首次 advance——此为本借用架构的已知边界。
+    pub(crate) fn drain_child_requests(&mut self) -> std::vec::Drain<'_, String> {
+        self.pending_child_animations.drain(..)
+    }
+
+    /// Take the pending requests and their allocation. The internal frame loop uses drain instead.
     pub fn take_child_animation_requests(&mut self) -> Vec<String> {
         std::mem::take(&mut self.pending_child_animations)
     }
