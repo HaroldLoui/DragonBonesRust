@@ -5,10 +5,11 @@ use std::sync::Arc;
 use bevy::asset::{AssetApp, AssetPlugin};
 use bevy::image::Image;
 use bevy::prelude::*;
+use bevy::sprite_render::MeshMaterial2d;
 use dragonbones_bevy::{
     AtlasAsset, DragonBonesArmature, DragonBonesCommand, DragonBonesExtraAtlases,
-    DragonBonesInstance, DragonBonesPlugin, DragonBonesRuntime, DragonBonesSlot,
-    DragonBonesSlotVisual, SkeletonAsset,
+    DragonBonesInstance, DragonBonesMaterial, DragonBonesPlugin, DragonBonesRuntime,
+    DragonBonesSlot, DragonBonesSlotVisual, SkeletonAsset,
 };
 use dragonbones_core::model::TextureAtlasData;
 use dragonbones_core::parser::ObjectDataParser;
@@ -207,6 +208,7 @@ fn replace_atlas_command_refreshes_the_page_and_slot_image() {
     std::sync::Arc::make_mut(replacement.textures.get_mut("t1").expect("texture"))
         .region
         .x = 8.0;
+    let same_layout = replacement.clone();
     let replacement = app
         .world_mut()
         .resource_mut::<Assets<AtlasAsset>>()
@@ -248,4 +250,37 @@ fn replace_atlas_command_refreshes_the_page_and_slot_image() {
         .map(|(_, visual)| visual.atlas_image.clone())
         .expect("slot visual");
     assert_eq!(image, image2, "slot visual must use the new page image");
+
+    // A new bitmap with identical region metadata does not change any core
+    // transform or content revision. The adapter must still notice it.
+    let next = app
+        .world_mut()
+        .resource_mut::<Assets<Image>>()
+        .add(Image::default());
+    let page = app
+        .world_mut()
+        .resource_mut::<Assets<AtlasAsset>>()
+        .add(AtlasAsset {
+            data: same_layout,
+            texture: next.clone(),
+        });
+    app.world_mut()
+        .write_message(DragonBonesCommand::replace_atlas(root, 1, page));
+    app.update();
+    let slot = app.world().get::<DragonBonesInstance>(root).unwrap().slots[1];
+    let visual = app.world().get::<DragonBonesSlotVisual>(slot).unwrap();
+    assert_eq!(visual.atlas_image, next);
+    let material = app
+        .world()
+        .get::<MeshMaterial2d<DragonBonesMaterial>>(slot)
+        .unwrap();
+    let assets = app.world().resource::<Assets<DragonBonesMaterial>>();
+    assert_eq!(assets.get(&material.0).unwrap().texture, next);
+    app.world_mut().entity_mut(root).despawn();
+    app.update();
+    assert!(
+        app.world()
+            .resource::<Assets<DragonBonesMaterial>>()
+            .is_empty()
+    );
 }

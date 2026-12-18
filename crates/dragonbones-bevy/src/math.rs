@@ -22,11 +22,8 @@ pub fn matrix_to_affine3a(matrix: &Matrix, z: f32) -> Affine3A {
 /// Write an affine matrix into `GlobalTransform`, preserving change-detection
 /// semantics (`set_if_neq`) so static slots do not wake Bevy's render
 /// extraction every frame.
-pub fn write_global_transform(global: &mut GlobalTransform, affine: Affine3A) {
-    let next = GlobalTransform::from(Mat4::from(affine));
-    if *global != next {
-        *global = next;
-    }
+pub fn write_global_transform(global: &mut Mut<GlobalTransform>, affine: Affine3A) {
+    global.set_if_neq(GlobalTransform::from(Mat4::from(affine)));
 }
 
 /// DragonBones color multiplier + alpha. Color offsets are intentionally not
@@ -67,14 +64,11 @@ pub fn slot_color_offset(slot: &Slot) -> Vec4 {
     color_offset_from_transform(&slot.color_transform)
 }
 
-/// Slot draw order is the position in `Armature::slots` after the core's
-/// z-sort. Use a small negative z so Bevy's transparent phase draws earlier
-/// slots first.
+/// Use the current draw rank. Bevy's 2D transparent phase sorts ascending by
+/// world z, so later slots draw in front.
 #[must_use]
-pub fn slot_z(order: usize) -> f32 {
-    // Bevy's 2D transparent phase sorts ascending by world z; higher z draws
-    // later (in front). Core's slot Vec order is back-to-front.
-    order as f32 * 0.001
+pub fn slot_z(draw_rank: usize) -> f32 {
+    draw_rank as f32 * 0.001
 }
 
 #[cfg(test)]

@@ -134,16 +134,14 @@ pub struct DragonBonesBoneAttachment {
 
 /// Tuning knobs for the adapter's per-frame slot sync.
 ///
-/// The resource must be inserted *before* [`DragonBonesPlugin`] to take effect
-/// (the plugin only calls `init_resource`, which keeps an existing value).
+/// [`DragonBonesPlugin`] preserves an existing resource. Changes made at
+/// runtime take effect on the next [`DragonBonesSystems::SyncTransforms`].
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DragonBonesSyncConfig {
-    /// Skip the whole per-slot sync pass for an armature whose pose hash and
-    /// root affine are unchanged since the previous frame.
-    ///
-    /// This is what makes idle armatures (paused animation, static props) cheap:
-    /// instead of rewriting every slot, the adapter only hashes the pose. Set to
-    /// `false` to force the pre-optimization behaviour (every slot, every frame).
+    /// Skip slot updates when the pose, effective root transform and visibility
+    /// are unchanged and propagation has left the slot transforms intact.
+    /// Set to `false` to update every slot without hashing. Re-enabling this
+    /// option starts with one full sync.
     pub skip_clean_armatures: bool,
 }
 
@@ -157,14 +155,13 @@ impl Default for DragonBonesSyncConfig {
 
 /// Cross-armature draw-order aid.
 ///
-/// Within one armature, slots already get a deterministic z from their order.
-/// When several top-level armatures share the same root z, set
-/// `armature_z_step` to a value larger than one armature's slot span
-/// (`slot_count * 0.001`) to keep each armature's slots contiguous. Layering by
-/// gameplay intent still belongs on the root `Transform::translation.z`.
+/// For roots at equal depth, use a step larger than the greatest accumulated
+/// slot depth in any tree. Each slot adds `draw_rank * 0.001` to its effective
+/// root z. A child root inherits the depth of its parent slot.
 #[derive(Resource, Debug, Clone, Copy, PartialEq)]
 pub struct DragonBonesSorting {
-    /// Extra z per top-level armature index. `0.0` keeps the old behaviour.
+    /// Extra z per top-level armature index. This leaves the game root's
+    /// transform untouched. Defaults to `0.0`.
     pub armature_z_step: f32,
 }
 
@@ -412,6 +409,9 @@ impl Plugin for DragonBonesPlugin {
                 PostUpdate,
                 DragonBonesSystems::SyncTransforms
                     .after(TransformSystems::Propagate)
+                    // Mesh changes must reach bounds and retained Transparent2d
+                    // sort keys before Bevy checks material specialization.
+                    .before(bevy::asset::AssetEventSystems)
                     .before(VisibilitySystems::VisibilityPropagate)
                     .before(VisibilitySystems::CalculateBounds)
                     .before(VisibilitySystems::UpdateFrusta)

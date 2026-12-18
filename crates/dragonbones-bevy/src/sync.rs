@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use bevy::math::Affine3A;
 use bevy::prelude::*;
 use bevy::sprite_render::MeshMaterial2d;
-use dragonbones_core::armature::{ArmatureIdx, SlotIdx};
+use dragonbones_core::armature::{ArmatureIdx, Slot, SlotIdx};
 
 use crate::blend::DragonBonesBlend;
 use crate::hash::{armature_pose_hash, slot_visual_hash};
@@ -19,6 +19,16 @@ use crate::runtime::{
     DragonBonesBoneAttachment, DragonBonesChildArmature, DragonBonesInstance, DragonBonesRuntime,
     DragonBonesSlot, DragonBonesSyncConfig,
 };
+
+fn slot_world(root: Affine3A, slot: &Slot, local: bool) -> Affine3A {
+    let mut world = if local {
+        root * matrix_to_affine3a(&slot.base.global_transform_matrix, 0.0)
+    } else {
+        root
+    };
+    world.translation.z = root.translation.z + slot_z(slot.draw_rank);
+    world
+}
 
 /// B2 transform/color/visibility sync.
 ///
@@ -90,7 +100,7 @@ pub(crate) fn sync_dragonbones(
         &DragonBonesSlot,
         &mut GlobalTransform,
         &mut Visibility,
-        &Mesh2d,
+        &mut Mesh2d,
         &mut MeshMaterial2d<DragonBonesMaterial>,
         &mut DragonBonesSlotVisual,
     )>,
@@ -123,7 +133,9 @@ pub(crate) fn sync_dragonbones(
                 child_links.push((armature_idx, entity, child.parent, child.parent_slot))
             }
             None => {
-                top_affines.insert(armature_idx, global.affine());
+                let mut affine = global.affine();
+                affine.translation.z += sorting.armature_z_step * armature_idx.index() as f32;
+                top_affines.insert(armature_idx, affine);
                 // Hiding the root has to hide the armature; ancestors are handled
                 // by Bevy's visibility propagation over the slot `Inherited`
                 // values. `Visible`/`Inherited` both mean "not hidden here".
@@ -172,10 +184,7 @@ pub(crate) fn sync_dragonbones(
             let Some(slot) = armature.slots.get(slot_idx.index()) else {
                 continue;
             };
-            let order = slot.draw_rank;
-            let mut slot_world =
-                parent_affine * matrix_to_affine3a(&slot.base.global_transform_matrix, 0.0);
-            slot_world.translation.z = parent_affine.translation.z + slot_z(order);
+            let slot_world = slot_world(parent_affine, slot, true);
             let parent_bone_visible = armature
                 .bones
                 .get(slot.parent.index())
@@ -214,16 +223,11 @@ pub(crate) fn sync_dragonbones(
         }
     }
 
-    // 4) Armature-level dirty check, then slot order maps for dirty armatures.
-    for (_entity, instance, global, visibility, child) in &mut roots {
+    // 4) Compare the effective root, including the top-level sorting offset.
+    for (_, instance, global, ..) in &mut roots {
         let armature_idx = instance.armature;
-        let (affine, visible) = if child.is_some() {
-            match resolved.get(&armature_idx) {
-                Some(&(affine, visible)) => (affine, visible),
-                None => continue,
-            }
-        } else {
-            (global.affine(), !matches!(*visibility, Visibility::Hidden))
+        let Some(&(affine, visible)) = resolved.get(&armature_idx) else {
+            continue;
         };
         let Some(armature) = factory
             .armatures
@@ -237,7 +241,8 @@ pub(crate) fn sync_dragonbones(
             continue;
         };
         let clean = if config.skip_clean_armatures {
-            if binding.last_root == Some(affine)
+            if !global.is_changed()
+                && binding.last_root == Some(affine)
                 && binding.last_pose == Some(pose)
                 && binding.last_visible == Some(visible)
             {
@@ -261,8 +266,15 @@ pub(crate) fn sync_dragonbones(
         }
     }
     // 5) Per-slot pass for dirty armatures.
-    for (_entity, slot_ref, mut global, mut visibility, mesh_handle, mut material, mut visual) in
-        &mut slots
+    for (
+        _entity,
+        slot_ref,
+        mut global,
+        mut visibility,
+        mut mesh_handle,
+        mut material,
+        mut visual,
+    ) in &mut slots
     {
         if !dirty.contains(&slot_ref.armature) {
             continue;
@@ -280,24 +292,7 @@ pub(crate) fn sync_dragonbones(
         let Some(slot) = armature.slots.get(slot_ref.slot.index()) else {
             continue;
         };
-        let order = slot.draw_rank;
         debug_assert_eq!(slot.idx, slot_ref.slot);
-
-        let world = match visual.kind {
-            SlotRenderKind::Local => {
-                root_affine * matrix_to_affine3a(&slot.base.global_transform_matrix, 0.0)
-            }
-            SlotRenderKind::ArmatureSpace | SlotRenderKind::Empty => root_affine,
-        };
-        let mut world = world;
-        let armature_band = bindings
-            .get(&slot_ref.armature)
-            .filter(|binding| binding.parent.is_none())
-            .map_or(0.0, |_| {
-                sorting.armature_z_step * slot_ref.armature.index() as f32
-            });
-        world.translation.z = root_affine.translation.z + armature_band + slot_z(order);
-        write_global_transform(&mut global, world);
 
         let parent_visible = armature
             .bones
@@ -437,6 +432,18 @@ pub(crate) fn sync_dragonbones(
         {
             update_unskinned_positions(unskinned, slot_deform(slot), &mut mesh);
         }
+
+        // A display switch can change coordinate space on this very frame.
+        // A child display has no mesh but its slot still anchors the child.
+        let local = visual.kind == SlotRenderKind::Local || slot.child_armature.is_some();
+        let world = slot_world(root_affine, slot, local);
+        if visual.last_z != world.translation.z {
+            // Bevy 0.20 extracts a changed transform but retains the old
+            // Transparent2d sort key until the mesh is queued again.
+            visual.last_z = world.translation.z;
+            mesh_handle.set_changed();
+        }
+        write_global_transform(&mut global, world);
 
         if visual.color != color
             && let Some(mut mesh) = meshes.get_mut(&mesh_handle.0)

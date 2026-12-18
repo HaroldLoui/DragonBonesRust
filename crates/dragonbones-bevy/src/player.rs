@@ -738,6 +738,17 @@ pub(crate) fn apply_dragonbones_commands(
                 message,
             });
         } else {
+            // A replacement may select a different atlas with exactly the
+            // same region metadata. Image handles live outside the core hash.
+            if matches!(
+                command.action,
+                DragonBonesAction::ReplaceSkin { .. }
+                    | DragonBonesAction::ReplaceSkinFrom { .. }
+                    | DragonBonesAction::ReplaceDisplay { .. }
+            ) && let Some(binding) = runtime.bindings.get_mut(&instance.armature)
+            {
+                binding.last_pose = None;
+            }
             // Flush state changes (seek, slot tint, alpha, content replacement)
             // into the pose before this frame's sync runs.
             runtime.factory.advance_one(instance.armature, 0.0);
@@ -818,8 +829,10 @@ fn apply_replace_atlas(
                 .atlas_sets
                 .get_mut(&atlas_key)
                 .and_then(|pages| pages.get_mut(page))
+            && (existing.0 != asset.texture || existing.1 != size)
         {
             *existing = (asset.texture.clone(), size);
+            binding.last_pose = None;
         }
     }
     Ok(())

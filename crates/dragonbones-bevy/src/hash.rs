@@ -12,6 +12,7 @@
 //! - [`slot_visual_hash`] decides whether one slot's mesh has to be rebuilt
 //!   (display/texture/geometry content changed without a display-frame change).
 
+use dragonbones_core::armature::bone::BoneRuntime;
 use dragonbones_core::armature::{Armature, Slot};
 use dragonbones_core::geom::{ColorTransform, Matrix};
 
@@ -136,6 +137,13 @@ pub(crate) fn armature_pose_hash(armature: &Armature) -> u64 {
     for bone in &armature.bones {
         hash_matrix(&mut hasher, &bone.base.global_transform_matrix);
         hasher.mix_bool(bone.visible);
+        // A surface's global matrix is fitted to its four corners. Interior
+        // points can still move vertices of a mesh attached to the surface.
+        if let BoneRuntime::Surface(surface) = &bone.runtime {
+            for &value in &surface.vertices {
+                hasher.mix_f64(value);
+            }
+        }
     }
     hasher.finish()
 }

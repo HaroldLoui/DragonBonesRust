@@ -1,8 +1,7 @@
 //! End-to-end tests for child-armature slot displays.
 //!
 //! No shipped asset uses an armature display, so this test drives a synthetic
-//! skeleton with two armatures ("Parent" whose slot displays "Child") through the
-//! adapter:
+//! skeleton with nested armatures through the adapter.
 //!
 //! - core builds the child armature (`BaseFactory::_buildChildArmature`) and
 //!   links it from the slot display;
@@ -10,80 +9,19 @@
 //!   the child armature's world matrix is the owning slot's world matrix;
 //! - despawning the parent releases the whole subtree's meshes/materials.
 
-use std::sync::Arc;
+#[path = "common/child_rig.rs"]
+mod child_rig;
 
 use bevy::asset::{AssetApp, AssetPlugin};
 use bevy::prelude::*;
 use bevy::time::Virtual;
 use bevy::transform::TransformPlugin;
 use dragonbones_bevy::{
-    AtlasAsset, DragonBonesArmature, DragonBonesChildArmature, DragonBonesEvent,
-    DragonBonesInstance, DragonBonesPlugin, DragonBonesRuntime, DragonBonesSystems, SkeletonAsset,
+    DragonBonesArmature, DragonBonesChildArmature, DragonBonesEvent, DragonBonesInstance,
+    DragonBonesPlugin, DragonBonesRuntime, DragonBonesSlot, DragonBonesSlotVisual,
+    DragonBonesSorting, DragonBonesSyncConfig, DragonBonesSystems, SlotRenderKind, slot_z,
 };
-use dragonbones_core::model::TextureAtlasData;
-use dragonbones_core::parser::ObjectDataParser;
 use serde_json::{Value, json};
-
-fn skeleton_json() -> Value {
-    json!({
-        "frameRate": 24,
-        "name": "SyntheticChild",
-        "version": "5.5",
-        "compatibleVersion": "5.5",
-        "armature": [
-            {
-                "type": "Armature",
-                "frameRate": 24,
-                "name": "Parent",
-                "aabb": { "x": 0, "y": 0, "width": 40, "height": 40 },
-                "bone": [{ "name": "root" }],
-                "slot": [{ "name": "ps", "parent": "root" }],
-                "skin": [{
-                    "name": "",
-                    "slot": [{
-                        "name": "ps",
-                        "display": [{
-                            "type": "armature",
-                            "name": "Child",
-                            "inheritAnimation": true
-                        }]
-                    }]
-                }],
-                "animation": [{
-                    "duration": 1,
-                    "playTimes": 0,
-                    "name": "idle",
-                    "bone": [{ "name": "root" }]
-                }]
-            },
-            {
-                "type": "Armature",
-                "frameRate": 24,
-                "name": "Child",
-                "aabb": { "x": 0, "y": 0, "width": 20, "height": 20 },
-                "bone": [{ "name": "root" }],
-                "slot": [{ "name": "cs", "parent": "root" }],
-                "skin": [{
-                    "name": "",
-                    "slot": [{
-                        "name": "cs",
-                        "display": [{
-                            "type": "image",
-                            "name": "tex",
-                            "transform": { "x": 0, "y": 0 }
-                        }]
-                    }]
-                }],
-                "animation": [{
-                    "duration": 1,
-                    "playTimes": 0,
-                    "name": "idle",
-                    "bone": [{ "name": "root" }]
-                }]
-            }
-        ]
-    })
-}
 
 /// Parent slot with two armature displays: a slot shows exactly one display at
 /// a time, so only the selected child armature may be visible.
@@ -164,16 +102,6 @@ fn dual_display_skeleton_json() -> Value {
     })
 }
 
-fn atlas_json() -> Value {
-    json!({
-        "name": "SyntheticChild",
-        "imagePath": "synthetic.png",
-        "width": 32,
-        "height": 32,
-        "SubTexture": [{ "name": "tex", "x": 0, "y": 0, "width": 16, "height": 16 }]
-    })
-}
-
 #[derive(Resource, Default)]
 struct Collected(Vec<DragonBonesEvent>);
 
@@ -188,6 +116,10 @@ fn take_events(app: &mut App) -> Vec<DragonBonesEvent> {
 }
 
 fn app_with_child_rig() -> (App, Entity) {
+    app_with_rig(child_rig::chain(2), Transform::from_xyz(10.0, 20.0, 0.0))
+}
+
+fn app_with_rig(data: Value, transform: Transform) -> (App, Entity) {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
         .add_plugins(AssetPlugin::default())
@@ -199,40 +131,8 @@ fn app_with_child_rig() -> (App, Entity) {
     app.init_resource::<Collected>();
     app.add_systems(Update, collect_events.after(DragonBonesSystems::Advance));
 
-    let skeleton_data = ObjectDataParser::default()
-        .parse_dragon_bones_data(&skeleton_json(), 1.0)
-        .expect("synthetic skeleton parses");
-    let mut atlas_data = TextureAtlasData::default();
-    assert!(
-        ObjectDataParser::default().parse_texture_atlas_data(&atlas_json(), &mut atlas_data, 1.0),
-        "synthetic atlas parses"
-    );
-
-    let skeleton = app
-        .world_mut()
-        .resource_mut::<Assets<SkeletonAsset>>()
-        .add(SkeletonAsset {
-            data: Arc::new(skeleton_data),
-        });
-    let atlas = app
-        .world_mut()
-        .resource_mut::<Assets<AtlasAsset>>()
-        .add(AtlasAsset {
-            data: atlas_data,
-            texture: Handle::default(),
-        });
-    let root = app
-        .world_mut()
-        .spawn((
-            DragonBonesArmature {
-                skeleton,
-                atlas,
-                armature_name: "Parent".to_owned(),
-                animation: Some("idle".to_owned()),
-            },
-            Transform::from_xyz(10.0, 20.0, 0.0),
-        ))
-        .id();
+    let request = child_rig::install(&mut app, &data);
+    let root = app.world_mut().spawn((request, transform)).id();
     app.update();
     (app, root)
 }
@@ -326,51 +226,8 @@ fn despawning_the_parent_releases_the_child_armature_assets() {
 }
 
 fn app_with_dual_display_rig() -> (App, Entity) {
-    let mut app = App::new();
-    app.add_plugins(MinimalPlugins)
-        .add_plugins(AssetPlugin::default())
-        .init_asset::<Mesh>()
-        .add_plugins(TransformPlugin)
-        .add_plugins(DragonBonesPlugin);
-    app.init_resource::<Collected>();
-    app.add_systems(Update, collect_events.after(DragonBonesSystems::Advance));
-
-    let skeleton_data = ObjectDataParser::default()
-        .parse_dragon_bones_data(&dual_display_skeleton_json(), 1.0)
-        .expect("synthetic dual-display skeleton parses");
-    let mut atlas_data = TextureAtlasData::default();
-    assert!(
-        ObjectDataParser::default().parse_texture_atlas_data(&atlas_json(), &mut atlas_data, 1.0),
-        "synthetic atlas parses"
-    );
-
-    let skeleton = app
-        .world_mut()
-        .resource_mut::<Assets<SkeletonAsset>>()
-        .add(SkeletonAsset {
-            data: Arc::new(skeleton_data),
-        });
-    let atlas = app
-        .world_mut()
-        .resource_mut::<Assets<AtlasAsset>>()
-        .add(AtlasAsset {
-            data: atlas_data,
-            texture: Handle::default(),
-        });
-    let root = app
-        .world_mut()
-        .spawn((
-            DragonBonesArmature {
-                skeleton,
-                atlas,
-                armature_name: "Parent".to_owned(),
-                animation: Some("idle".to_owned()),
-            },
-            Transform::default(),
-        ))
-        .id();
+    let (mut app, root) = app_with_rig(dual_display_skeleton_json(), Transform::default());
     app.world_mut().resource_mut::<Time<Virtual>>().pause();
-    app.update();
     (app, root)
 }
 
@@ -568,4 +425,160 @@ fn child_armature_events_are_forwarded() {
             .map(|event| (event.armature, event.event_type()))
             .collect::<Vec<_>>()
     );
+}
+
+fn translation(app: &App, entity: Entity) -> Vec3 {
+    app.world()
+        .get::<GlobalTransform>(entity)
+        .unwrap()
+        .translation()
+}
+
+#[test]
+fn stationary_sorting_change_reaches_every_level_once_and_preserves_the_game_root() {
+    let mut rig = child_rig::chain(3);
+    for level in rig["armature"].as_array_mut().unwrap() {
+        level["bone"][0]["transform"] = json!({"x":3});
+        // Give the displayed slot a nonzero draw rank at each level.
+        level["slot"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"name":"back","parent":"root"}));
+    }
+    let (mut app, first) = app_with_rig(rig, Transform::default());
+    let request = app
+        .world()
+        .get::<DragonBonesArmature>(first)
+        .unwrap()
+        .clone();
+    let transform = Transform::from_xyz(10.0, 20.0, 5.0).with_scale(Vec3::new(2.0, -2.0, 3.0));
+    let root = app.world_mut().spawn((request, transform)).id();
+    app.update();
+    let index = app
+        .world()
+        .get::<DragonBonesInstance>(root)
+        .unwrap()
+        .armature;
+    assert_ne!(index.index(), 0);
+    let children = descendant_chain(&mut app, root);
+    assert_eq!(children.len(), 2);
+    for (skip, step) in [
+        (true, 0.5),
+        (true, 0.5),
+        (false, -0.25),
+        (true, 0.75),
+        (true, 0.0),
+    ] {
+        app.world_mut()
+            .resource_mut::<DragonBonesSyncConfig>()
+            .skip_clean_armatures = skip;
+        app.world_mut()
+            .resource_mut::<DragonBonesSorting>()
+            .armature_z_step = step;
+        app.world_mut().run_schedule(PostUpdate);
+        assert_eq!(*app.world().get::<Transform>(root).unwrap(), transform);
+        assert_eq!(translation(&app, root), transform.translation);
+        let mut expected = transform.translation;
+        expected.z += step * index.index() as f32;
+        for entity in [root, children[0], children[1]] {
+            if entity != root {
+                assert!(translation(&app, entity).abs_diff_eq(expected, 1e-5));
+            }
+            let slot = app
+                .world()
+                .get::<DragonBonesInstance>(entity)
+                .unwrap()
+                .slots[1];
+            expected.x += 6.0;
+            expected.z += slot_z(1);
+            let actual = translation(&app, slot);
+            assert!(actual.abs_diff_eq(expected, 1e-5), "{actual} vs {expected}");
+        }
+    }
+
+    // Moving the game root while cancelling that move in the sorting offset
+    // keeps the effective affine identical. Propagation still rewrites slots.
+    let slot = app.world().get::<DragonBonesInstance>(root).unwrap().slots[1];
+    let before = translation(&app, slot);
+    app.world_mut()
+        .get_mut::<Transform>(root)
+        .unwrap()
+        .translation
+        .z += index.index() as f32;
+    app.world_mut()
+        .resource_mut::<DragonBonesSorting>()
+        .armature_z_step = -1.0;
+    app.world_mut().run_schedule(PostUpdate);
+    assert_eq!(translation(&app, slot), before);
+}
+
+fn descendant_chain(app: &mut App, mut parent: Entity) -> Vec<Entity> {
+    let mut query = app
+        .world_mut()
+        .query::<(Entity, &DragonBonesChildArmature)>();
+    let mut chain = Vec::new();
+    loop {
+        let id = app
+            .world()
+            .get::<DragonBonesInstance>(parent)
+            .unwrap()
+            .armature;
+        let Some((child, _)) = query.iter(app.world()).find(|(_, link)| link.parent == id) else {
+            return chain;
+        };
+        chain.push(child);
+        parent = child;
+    }
+}
+
+#[test]
+fn display_switch_uses_the_new_coordinate_space_on_first_sync() {
+    let mut rig = child_rig::chain(2);
+    rig["armature"][1]["skin"][0]["slot"][0]["display"] = json!([
+        {"type":"image", "name":"tex", "transform":{"x":13}},
+        {"type":"mesh", "name":"tex", "vertices":[0,0, 8,0, 0,8],
+         "uvs":[0,0, 1,0, 0,1], "triangles":[0,1,2],
+         "weights":[1,0,1, 1,0,1, 1,0,1],
+         "slotPose":[1,0,0,1,0,0], "bonePose":[0,1,0,0,1,0,0]}
+    ]);
+    let transform = Transform::from_xyz(4.0, 5.0, 0.0).with_scale(Vec3::new(2.0, -2.0, 1.0));
+    let (mut app, _) = app_with_rig(rig, transform);
+    let (child, _, id) = child_armature_root(&mut app);
+    let entity = app.world().get::<DragonBonesInstance>(child).unwrap().slots[0];
+    let slot = app.world().get::<DragonBonesSlot>(entity).unwrap().slot;
+    let image_x = 4.0 + 2.0 * 13.0;
+    assert_eq!(translation(&app, entity).x, image_x);
+    for (display, kind, x) in [
+        (-1, SlotRenderKind::Empty, 4.0),
+        (0, SlotRenderKind::Local, image_x),
+        (1, SlotRenderKind::ArmatureSpace, 4.0),
+        (0, SlotRenderKind::Local, image_x),
+        (-1, SlotRenderKind::Empty, 4.0),
+        (1, SlotRenderKind::ArmatureSpace, 4.0),
+        (-1, SlotRenderKind::Empty, 4.0),
+    ] {
+        {
+            let mut runtime = app
+                .world_mut()
+                .get_non_send_mut::<DragonBonesRuntime>()
+                .unwrap();
+            runtime.factory.armature_mut(id).slots[slot.index()].set_display_index(display, false);
+            runtime.factory.advance_one(id, 0.0);
+        }
+        for _ in 0..2 {
+            app.world_mut().run_schedule(PostUpdate);
+            assert_eq!(
+                app.world()
+                    .get::<DragonBonesSlotVisual>(entity)
+                    .unwrap()
+                    .kind,
+                kind
+            );
+            assert_eq!(translation(&app, entity).x, x);
+            assert_eq!(
+                slot_visibility(&app, entity) == Visibility::Hidden,
+                display < 0
+            );
+        }
+    }
 }

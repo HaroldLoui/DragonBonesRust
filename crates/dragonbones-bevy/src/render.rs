@@ -170,6 +170,9 @@ pub struct DragonBonesSlotVisual {
     /// Blend mode currently applied by the slot's material.
     pub blend: DragonBonesBlend,
     pub last_display_frame: Option<usize>,
+    /// Last depth sent to the transparent phase. Bevy propagation can replace
+    /// the slot's GlobalTransform before sync, so it cannot serve as history.
+    pub(crate) last_z: f32,
     /// Fingerprint of the display/frame content the mesh was built from; the
     /// sync pass rebuilds the mesh when the content changes without a frame
     /// index change (runtime `replace_*` calls).
@@ -240,6 +243,7 @@ pub(crate) fn spawn_slot(
                 atlas_image: atlas_image.clone(),
                 blend,
                 last_display_frame: slot.display_frame,
+                last_z: 0.0,
                 content_hash: crate::hash::slot_visual_hash(slot),
                 color: slot_color(slot),
                 color_offset,
