@@ -187,3 +187,76 @@ pub fn attach_and_play(factory: &mut BaseFactory, idx: ArmatureIdx, animation: &
         .goto_and_play_by_time(animation, 0.0, -1)
         .unwrap_or_else(|| panic!("goto_and_play_by_time({animation}) 失败"));
 }
+
+/// Shared workload for timings and allocation counts. One toggle includes two
+/// ticks so both changes actually refresh the live timelines.
+pub struct MaskPlayback {
+    factory: BaseFactory,
+    id: ArmatureIdx,
+    state: dragonbones_core::animation::StateId,
+    root: String,
+    leaf: String,
+}
+
+impl MaskPlayback {
+    const DT: f64 = 1.0 / 60.0;
+
+    pub fn new(rig: &Rig) -> Self {
+        let (mut factory, id) = build_fixture(rig);
+        factory.attach_armature(factory.root_clock(), id).unwrap();
+        let state = factory
+            .armature_mut(id)
+            .animation
+            .goto_and_play_by_time(rig.spec.animation, 0.0, 0)
+            .unwrap();
+        for _ in 0..24 {
+            factory.advance_time(Self::DT);
+        }
+        let bones = &factory.armature(id).bones;
+        let root = bones[0].bone_name.clone();
+        let leaf = bones.last().unwrap().bone_name.clone();
+        let mut playback = Self {
+            factory,
+            id,
+            state,
+            root,
+            leaf,
+        };
+        playback.readd();
+        playback.factory.advance_time(Self::DT);
+        playback
+    }
+
+    pub fn readd(&mut self) {
+        let arm = self.factory.armature_mut(self.id);
+        arm.animation
+            .state_mut(self.state)
+            .unwrap()
+            .add_bone_mask(&self.root, true, &arm.bones);
+    }
+
+    pub fn rebuild(&mut self) {
+        self.factory
+            .armature_mut(self.id)
+            .animation
+            .state_mut(self.state)
+            .unwrap()
+            .remove_all_bone_mask();
+        self.readd();
+    }
+
+    pub fn toggle(&mut self) {
+        let arm = self.factory.armature_mut(self.id);
+        arm.animation
+            .state_mut(self.state)
+            .unwrap()
+            .remove_bone_mask(&self.leaf, false, &arm.bones);
+        self.factory.advance_time(Self::DT);
+        let arm = self.factory.armature_mut(self.id);
+        arm.animation
+            .state_mut(self.state)
+            .unwrap()
+            .add_bone_mask(&self.leaf, false, &arm.bones);
+        self.factory.advance_time(Self::DT);
+    }
+}

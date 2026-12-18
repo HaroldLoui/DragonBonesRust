@@ -8,6 +8,7 @@
 //! - `build`: 一次 `build_armature` + `parse_texture_atlas_data`；
 //! - `advance/frame`: 稳态下 `BaseFactory::advance_time(1/60)` 每帧的分配次数/字节；
 //! - `cache24_live_B` 记录开启缓存和预热 600 帧期间的堆申请净增量。
+//! - 遮罩测试分别计数重复添加、单骨切换两帧、清空后重新添加子树。
 //! - `load_all`: 29 套 assets 全量解析（demo 启动路径）。
 
 mod common;
@@ -221,6 +222,19 @@ fn main() {
         let (_, nested, _) = measure_playback(&rig, true);
         println!(
             "{:<14} play+first={first}   cache24/600={cached}   cache24_live_B={live}   nested_clock/600={nested}",
+            spec.name
+        );
+    }
+
+    println!("\n== mask allocations per operation (toggle includes two ticks) ==");
+    for spec in common::RIGS {
+        let mut playback = common::MaskPlayback::new(&common::load_rig(spec));
+        playback.toggle();
+        let (repeat, _) = measure(|| playback.readd());
+        let (toggle, _) = measure(|| playback.toggle());
+        let (rebuild, _) = measure(|| playback.rebuild());
+        println!(
+            "{:<14} repeat_add={repeat}   toggle={toggle}   rebuild={rebuild}",
             spec.name
         );
     }

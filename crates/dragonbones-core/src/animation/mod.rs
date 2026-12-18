@@ -2,6 +2,7 @@
 
 pub mod animation_state;
 pub mod blend_state;
+mod bone_mask;
 mod player;
 pub mod state_id;
 pub mod timeline_state;

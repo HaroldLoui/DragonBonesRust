@@ -5,6 +5,7 @@ use crate::model::{AnimationConfig, AnimationData};
 
 use super::AnimationUpdateCtx;
 use super::blend_state::BlendTable;
+use super::bone_mask::BoneMask;
 use super::state_id::StateId;
 use super::timeline_state::{ActionTimelineTime, TimelinePlayState};
 use super::timeline_states::TimelineInstance;
@@ -152,7 +153,7 @@ pub struct AnimationState {
     pub weight_result: f64,
     pub action_play_state: TimelinePlayState,
     pub(crate) timeline_dirty: TimelineDirty,
-    pub(crate) bone_mask: Vec<String>,
+    pub(super) bone_mask: BoneMask,
     pub(crate) action_timeline: Option<TimelineInstance>,
     pub(crate) z_order_timeline: Option<TimelineInstance>,
     pub(crate) bone_timelines: Vec<TimelineInstance>,
@@ -199,7 +200,7 @@ impl Default for AnimationState {
             weight_result: 0.0,
             action_play_state: TimelinePlayState::Start,
             timeline_dirty: TimelineDirty::RebuildAll,
-            bone_mask: Vec::new(),
+            bone_mask: BoneMask::default(),
             action_timeline: None,
             z_order_timeline: None,
             bone_timelines: Vec::new(),
@@ -279,7 +280,7 @@ impl AnimationState {
             self.fade_progress = 0.999999;
         }
         if !config.bone_mask.is_empty() {
-            self.bone_mask.clone_from(&config.bone_mask);
+            self.bone_mask = BoneMask::from_names(&config.bone_mask);
         }
         self.timeline_dirty = TimelineDirty::RebuildAll;
     }
@@ -718,65 +719,28 @@ impl AnimationState {
         !self.bone_mask.is_empty()
     }
 
+    /// An empty mask allows every bone, including unrecognized names.
     #[must_use]
     pub fn contains_bone_mask(&self, bone_name: &str) -> bool {
-        self.bone_mask.is_empty() || self.bone_mask.iter().any(|name| name == bone_name)
+        self.bone_mask.contains(bone_name)
     }
 
     pub fn add_bone_mask(&mut self, bone_name: &str, recursive: bool, bones: &[Bone]) {
-        let Some(bone) = bones.iter().find(|bone| bone.bone_name == bone_name) else {
-            return;
-        };
-        if !self.bone_mask.iter().any(|name| name == bone_name) {
-            self.bone_mask.push(bone_name.to_owned());
+        if self.bone_mask.add(bone_name, recursive, bones) {
+            self.mark_timelines_for_refresh();
         }
-
-        if recursive {
-            for child in bones {
-                if !self.bone_mask.iter().any(|name| name == &child.bone_name)
-                    && bone.contains(bones, child.idx)
-                {
-                    self.bone_mask.push(child.bone_name.clone());
-                }
-            }
-        }
-        self.mark_timelines_for_refresh();
     }
 
     pub fn remove_bone_mask(&mut self, bone_name: &str, recursive: bool, bones: &[Bone]) {
-        if let Some(index) = self.bone_mask.iter().position(|name| name == bone_name) {
-            self.bone_mask.remove(index);
+        if self.bone_mask.remove(bone_name, recursive, bones) {
+            self.mark_timelines_for_refresh();
         }
-
-        if recursive && let Some(bone) = bones.iter().find(|bone| bone.bone_name == bone_name) {
-            if !self.bone_mask.is_empty() {
-                let mut index = 0;
-                while index < self.bone_mask.len() {
-                    let remove = bones
-                        .iter()
-                        .find(|candidate| candidate.bone_name == self.bone_mask[index])
-                        .is_some_and(|candidate| bone.contains(bones, candidate.idx));
-                    if remove {
-                        self.bone_mask.remove(index);
-                    } else {
-                        index += 1;
-                    }
-                }
-            } else {
-                for candidate in bones {
-                    if candidate.idx != bone.idx && !bone.contains(bones, candidate.idx) {
-                        self.bone_mask.push(candidate.bone_name.clone());
-                    }
-                }
-            }
-        }
-
-        self.mark_timelines_for_refresh();
     }
 
     pub fn remove_all_bone_mask(&mut self) {
-        self.bone_mask.clear();
-        self.mark_timelines_for_refresh();
+        if self.bone_mask.clear() {
+            self.mark_timelines_for_refresh();
+        }
     }
 }
 
