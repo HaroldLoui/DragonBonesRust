@@ -14,6 +14,87 @@ use crate::geom::Matrix;
 use crate::geom::transform::Transform;
 use crate::model::ArmatureData;
 
+/// A hit skips the bone axes, leaving their *local* poses stale. A later
+/// partial animation may move the parent while retaining that local pose.
+/// Keep only non-identity components alongside the ten-value global records.
+#[derive(Default)]
+pub(super) struct LocalPoseCache {
+    records: Vec<LocalPose>,
+    components: Vec<f64>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct LocalPose {
+    start: u32,
+    present: u8,
+}
+
+impl LocalPoseCache {
+    // Record offsets in FrameCache::frames count f64s, not records.
+    const WIDTH: usize = 10;
+    const IDENTITY: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0];
+
+    fn save(&mut self, offset: i32, pose: Transform) {
+        let Ok(offset) = usize::try_from(offset) else {
+            return;
+        };
+        let index = offset / Self::WIDTH;
+        // Offsets are appended in bone order. Several frames can refer to
+        // the same record. Leave holes for slots and identity poses.
+        if index < self.records.len() || pose == Transform::default() {
+            return;
+        }
+        // At most six values per ten-value record addressed by an i32.
+        let start = self.components.len() as u32;
+        let mut present = 0;
+        let values = [
+            pose.x,
+            pose.y,
+            pose.skew,
+            pose.rotation,
+            pose.scale_x,
+            pose.scale_y,
+        ];
+        for (i, value) in values.into_iter().enumerate() {
+            if value != Self::IDENTITY[i] {
+                present |= 1 << i;
+                self.components.push(value);
+            }
+        }
+        self.records.resize(index + 1, LocalPose::default());
+        self.records[index] = LocalPose { start, present };
+    }
+
+    fn pose(&self, offset: usize) -> Transform {
+        let Some(record) = self.records.get(offset / Self::WIDTH) else {
+            return Transform::default();
+        };
+        let mut pose = Self::IDENTITY;
+        let mut next = record.start as usize;
+        for (i, field) in pose.iter_mut().enumerate() {
+            if record.present & (1 << i) != 0 {
+                *field = self.components[next];
+                next += 1;
+            }
+        }
+        let [x, y, skew, rotation, scale_x, scale_y] = pose;
+        Transform::new(x, y, skew, rotation, scale_x, scale_y)
+    }
+
+    pub(super) fn restore(&self, bones: &mut [Bone], frame: usize) {
+        for bone in bones {
+            if let Some(offset) = bone
+                .cached_frame_indices
+                .as_ref()
+                .and_then(|row| row.get(frame))
+                .and_then(|&offset| usize::try_from(offset).ok())
+            {
+                bone.animation_pose = self.pose(offset);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct AnimationFrameCache {
     pub cached_frames: Vec<bool>,
@@ -78,7 +159,12 @@ impl AnimationFrameCache {
     }
 
     // Publish the hit bit only after all offsets have been written back.
-    pub(super) fn finish_frame(&mut self, index: usize, bones: &[Bone]) {
+    pub(super) fn finish_frame(
+        &mut self,
+        index: usize,
+        bones: &[Bone],
+        local: &mut LocalPoseCache,
+    ) {
         let Some(false) = self.cached_frames.get(index) else {
             return;
         };
@@ -89,6 +175,7 @@ impl AnimationFrameCache {
                 .and_then(|row| row.get(index))
                 && let Some(row) = self.bone_indices.get_mut(&bone.bone_name)
             {
+                local.save(*offset, bone.animation_pose);
                 row[index] = *offset;
             }
         }
@@ -174,5 +261,34 @@ impl FrameCache {
         transform.scale_y = values[9];
         transform.x = matrix.tx;
         transform.y = matrix.ty;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LocalPoseCache, Transform};
+
+    #[test]
+    fn sparse_poses_round_trip_each_subset_of_transform_components() {
+        fn pose(bits: usize) -> Transform {
+            let mut fields = LocalPoseCache::IDENTITY;
+            for (i, field) in fields.iter_mut().enumerate() {
+                if bits & (1 << i) != 0 {
+                    *field = [2.0, -3.0, 0.125, -0.25, 0.0, -1.0][i];
+                }
+            }
+            let [x, y, skew, rotation, sx, sy] = fields;
+            Transform::new(x, y, skew, rotation, sx, sy)
+        }
+
+        let mut cache = LocalPoseCache::default();
+        for bits in 0..64 {
+            // Interleave slot records, which have no local bone pose.
+            cache.save((bits * 20) as i32, pose(bits));
+        }
+        for bits in 0..64 {
+            assert_eq!(cache.pose(bits * 20), pose(bits));
+            assert_eq!(cache.pose(bits * 20 + 10), Transform::default());
+        }
     }
 }

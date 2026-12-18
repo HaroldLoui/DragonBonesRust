@@ -480,19 +480,29 @@ impl Animation {
         fade_events
     }
 
-    /// Only the host's single playing animation can use its per-armature table.
-    /// An animation borrowed from another armature can have the same name and
-    /// a different duration or IR.
+    /// A row describes a complete pose of the host clip. Weight, mask and
+    /// contributions from a previous pose are not part of the cache key.
     pub(crate) fn cache_animation_name(&self) -> Option<&str> {
         let [id] = self.play_order.as_slice() else {
             return None;
         };
         let state = self.states.get(*id)?;
+        if state.weight != 1.0
+            || state.has_bone_mask()
+            || state.additive
+            || !state.reset_to_pose
+            // Includes fade-out. A retained display can have a different
+            // local transform from the one authored for the cached frame.
+            || !state.display_control
+        {
+            return None;
+        }
+        // An external animation can have the same name but different IR.
         let source = &state.action_timeline.as_ref()?.source;
         (source.definition.is_none()
             && source.owner_armature == self.armature_name
             && Arc::ptr_eq(&source.data, self.data.as_ref()?))
-        .then_some(state.animation_name.as_str())
+        .then_some(source.animation_name.as_str())
     }
 
     /// Armature call path, extended with the current target slices for timeline

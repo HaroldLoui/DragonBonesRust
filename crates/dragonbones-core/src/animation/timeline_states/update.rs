@@ -41,14 +41,16 @@ pub(crate) fn update_groups(
         state.fade_state != FadeState::Complete || state.sub_fade_state == SubFadeState::Fading;
 
     for group in TIMELINE_GROUP_UPDATE_ORDER {
+        // Cached transforms do not contain bone alpha or surface vertices.
+        // Their auxiliary axes still run when the matrix row is a hit.
+        if group == TimelineGroup::Bone && !update_bone_timeline {
+            continue;
+        }
         let timelines = state.timeline_group_mut(group);
         let mut previous_bone_index = None;
         let mut previous_bone_blend = (false, 0, 0.0);
 
         for timeline in timelines {
-            if !update_bone_timeline && matches!(timeline.target, TimelineTarget::Bone(_)) {
-                continue;
-            }
             let active =
                 timeline.base.play_state <= super::super::timeline_state::TimelinePlayState::Play;
             if active {

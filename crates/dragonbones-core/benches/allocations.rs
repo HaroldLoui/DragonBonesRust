@@ -7,6 +7,7 @@
 //! - `parse`: 一次 `serde_json::from_str` + `ObjectDataParser` 全量解析；
 //! - `build`: 一次 `build_armature` + `parse_texture_atlas_data`；
 //! - `advance/frame`: 稳态下 `BaseFactory::advance_time(1/60)` 每帧的分配次数/字节；
+//! - `cache24_live_B` 记录开启缓存和预热 600 帧期间的堆申请净增量。
 //! - `load_all`: 29 套 assets 全量解析（demo 启动路径）。
 
 mod common;
@@ -115,9 +116,9 @@ fn measure_advance(rig: &common::Rig, frames: usize) -> (usize, usize, f64) {
     (allocs, bytes, elapsed)
 }
 
-// Exclude parsing, assembly, clock registration and cache initialization.
 // The cold sample includes the first evaluation that creates the timeline axes.
-fn measure_playback(rig: &common::Rig, nested: bool) -> (usize, usize) {
+// Keep the cache initialization and warm-up separate from steady-state counts.
+fn measure_playback(rig: &common::Rig, nested: bool) -> (usize, usize, isize) {
     let (mut factory, idx) = common::build_fixture(rig);
     let root = factory.root_clock();
     let clock = if nested {
@@ -136,6 +137,7 @@ fn measure_playback(rig: &common::Rig, nested: bool) -> (usize, usize) {
             .unwrap();
         factory.advance_time(DT);
     });
+    reset();
     if !nested {
         factory.set_armature_cache_frame_rate(idx, 24.0);
     }
@@ -145,9 +147,11 @@ fn measure_playback(rig: &common::Rig, nested: bool) -> (usize, usize) {
         }
     };
     advance();
+    let live =
+        ALLOC_BYTES.load(Ordering::Relaxed) as isize - FREED_BYTES.load(Ordering::Relaxed) as isize;
     let (warm, _) = measure(advance);
     std::hint::black_box(&factory);
-    (cold, warm)
+    (cold, warm, live)
 }
 
 // Subtract deallocations over this interval to measure live requested heap
@@ -213,10 +217,10 @@ fn main() {
     println!("\n== playback allocations (cold start, then 600 warm frames) ==");
     for spec in common::RIGS {
         let rig = common::load_rig(spec);
-        let (first, cached) = measure_playback(&rig, false);
-        let (_, nested) = measure_playback(&rig, true);
+        let (first, cached, live) = measure_playback(&rig, false);
+        let (_, nested, _) = measure_playback(&rig, true);
         println!(
-            "{:<14} play+first={first}   cache24/600={cached}   nested_clock/600={nested}",
+            "{:<14} play+first={first}   cache24/600={cached}   cache24_live_B={live}   nested_clock/600={nested}",
             spec.name
         );
     }

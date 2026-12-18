@@ -714,6 +714,11 @@ impl AnimationState {
     }
 
     #[must_use]
+    pub(crate) fn has_bone_mask(&self) -> bool {
+        !self.bone_mask.is_empty()
+    }
+
+    #[must_use]
     pub fn contains_bone_mask(&self, bone_name: &str) -> bool {
         self.bone_mask.is_empty() || self.bone_mask.iter().any(|name| name == bone_name)
     }
