@@ -98,8 +98,10 @@ is the armature's world placement; each slot is spawned as a child with a
   `DragonBonesRuntime::bone_transform` provides the read-only query path.
 - Color offset: non-zero offsets get a per-slot material uniform (shared materials
   stay zero-offset), so hit flashes / darkening do not break material batching.
-- Cross-armature order: `DragonBonesSorting::armature_z_step` places each
-  top-level armature's slots in a contiguous z band.
+- `DragonBonesSorting::armature_z_step` adds a depth offset once per top-level
+  armature. Each slot adds `draw_rank * 0.001` and each child root inherits its
+  parent slot's world transform. Changing the step updates idle armatures in
+  the same frame and leaves the top-level entity's transform untouched.
 - Color multipliers + global alpha baked into per-vertex colors, with one shared
   `DragonBonesMaterial` per `(atlas page, blend mode)` (see below).
 - DragonBones blend modes: Normal / Add / Multiply / Screen through a custom
@@ -115,8 +117,9 @@ is the armature's world placement; each slot is spawned as a child with a
 - Despawn → dispose lifecycle: despawning the armature root releases the core
   armature (through the reference implementation's deferred `dispose` buffer),
   the skeleton/atlas registrations and the mesh/material assets.
-- O(1) per-slot work in the sync system: a `SlotIdx` → draw-order map is built
-  once per armature per frame instead of a linear search per slot.
+- The adapter reads each slot by its stable `SlotIdx` and uses the current
+  `draw_rank` for rendering. A display switch selects the new mesh's coordinate
+  space before writing the slot's world transform.
 - Armature-level dirty check: a pose hash + root affine comparison skips the whole
   per-slot pass for idle armatures (see below and
   `cargo bench -p dragonbones-bevy`).
@@ -179,20 +182,18 @@ Notes:
 
 ## Armature-level dirty check
 
-Every frame the sync system hashes the armature pose (FNV-1a over slot order,
-slot matrices, display frames and their *content* — region/geometry/pivot —,
-visibility, colors, interpolated deform vertices and all bone matrices) and
-compares it plus the root affine with the values stored in the
-`ArmatureBinding`. Unchanged armatures skip the per-slot pass entirely; that is
-what makes idle characters cheap. The numbers live in `docs/optimization-roadmap.md`
-§3.2 (single source of truth): the normalized static-100-with-dirty-check cost
-after the 2026-10-31 P1 fixes is ≈88 µs, versus ≈78.6 µs before child-armature
-support (the added content fingerprint costs ≈10–12% and makes runtime
-`replace_*` calls refresh in the same frame).
+With `skip_clean_armatures` enabled, the adapter compares the effective root
+transform, visibility and pose hash against the last sync. The hash covers
+draw order, transforms, display revisions, colors, blending, deform data and
+surface lattice vertices. Atlas commands invalidate affected bindings when a
+new bitmap uses the same layout. A depth change also marks the slot's
+`Mesh2d` as changed so Bevy 0.20 refreshes its retained transparent sort key.
 
-A hash is used instead of a hand-maintained dirty flag so that *every* mutation
-source (animation advance, play/seek, replace APIs, moving the root) invalidates
-the cache without extra bookkeeping. Disable it when you need the old behaviour:
+The adapter resolves child roots each frame, reusing the link list and clearing
+only the arena indices touched last frame. When all armatures are clean, the
+slot pass ends early. Bone attachments still sync. Setting
+`skip_clean_armatures` to `false` skips hashing and forces a complete sync.
+Turning it back on starts with one complete sync.
 
 ```rust
 app.insert_resource(DragonBonesSyncConfig {
@@ -200,7 +201,8 @@ app.insert_resource(DragonBonesSyncConfig {
 });
 ```
 
-Benchmarks (also measure 1/10/100 armatures while animating):
+The sync benchmarks include idle and animated rigs, 16-level hierarchies
+and a scene reduced from 1,024 parent-child pairs to one pair.
 
 ```text
 cargo bench -p dragonbones-bevy
@@ -262,21 +264,23 @@ this API.
 
 ## Not yet implemented
 
-- Animation state machine (layer / group / transition / priority) and seeking the
-  playhead of a running animation without restarting it.
+- A high-level animation state machine with transition priorities.
 - Shader-based blend modes (Overlay / Darken / Lighten / HardLight / …); they
   currently fall back to Normal.
-- Replacement textures / replace-skin (换装).
 - Batching / armature-level dirty flags for *animated* armatures (the sync pass
   still runs every frame while a pose changes).
 
 ## Test coverage limits
 
-Headless tests exercise the ECS-facing paths (lifecycle, transforms, visibility
-propagation, asset loading, commands, sync). GPU-side correctness — pipeline
-compilation, the custom `Material2d`/WESL shader, blend states and draw order — is
-guarded by smoke-running the demo on a real machine; a headless CI machine without
-a GPU cannot compile those pipelines.
+The default suite covers the ECS, asset loaders, commands and lifecycle
+without a GPU. On a machine with a graphics adapter, run the optional
+offscreen test to verify pixel colors after sorting, visibility changes,
+culling and animated mesh updates. It also checks release of the armature
+tree and its materials. It exercises the normal blend mode.
+
+```text
+cargo test --locked -p dragonbones-bevy --test render_gpu -- --ignored
+```
 
 ## Demo
 
