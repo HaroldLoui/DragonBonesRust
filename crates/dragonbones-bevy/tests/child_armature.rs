@@ -582,3 +582,74 @@ fn display_switch_uses_the_new_coordinate_space_on_first_sync() {
         }
     }
 }
+
+#[test]
+fn hidden_or_invalid_parent_slot_cannot_reuse_a_visible_child() {
+    let (mut app, parent_root) = app_with_child_rig();
+    let (child, slot, _) = child_armature_root(&mut app);
+    let link = *app.world().get::<DragonBonesChildArmature>(child).unwrap();
+    let slot_id = app.world().get::<DragonBonesSlot>(slot).unwrap().slot;
+    for visible in [false, true] {
+        app.world_mut()
+            .get_non_send_mut::<DragonBonesRuntime>()
+            .unwrap()
+            .factory
+            .armature_mut(link.parent)
+            .slots[slot_id.index()]
+        .visible = visible;
+        app.world_mut().run_schedule(PostUpdate);
+        assert_eq!(
+            slot_visibility(&app, child) == Visibility::Inherited,
+            visible
+        );
+    }
+    let foreign_slot = app.world().get::<DragonBonesInstance>(child).unwrap().slots[0];
+    for target in [parent_root, foreign_slot, slot] {
+        app.world_mut()
+            .get_mut::<DragonBonesChildArmature>(child)
+            .unwrap()
+            .parent_slot = target;
+        app.world_mut().run_schedule(PostUpdate);
+        assert_eq!(
+            slot_visibility(&app, child) == Visibility::Inherited,
+            target == slot
+        );
+    }
+}
+
+#[test]
+fn a_recycled_armature_index_gets_fresh_transforms_and_visibility() {
+    let (mut app, root) = app_with_child_rig();
+    let request = app
+        .world()
+        .get::<DragonBonesArmature>(root)
+        .unwrap()
+        .clone();
+    let index = app
+        .world()
+        .get::<DragonBonesInstance>(root)
+        .unwrap()
+        .armature;
+    *app.world_mut().get_mut::<Visibility>(root).unwrap() = Visibility::Hidden;
+    app.world_mut().run_schedule(PostUpdate);
+    app.world_mut().entity_mut(root).despawn();
+    // Rebuild immediately, then once more after the recycle queue has flushed.
+    let interim = app.world_mut().spawn(request.clone()).id();
+    app.update();
+    app.world_mut().entity_mut(interim).despawn();
+    let next = app
+        .world_mut()
+        .spawn((request, Transform::from_xyz(8.0, 3.0, 2.0)))
+        .id();
+    app.update();
+    assert_eq!(
+        app.world()
+            .get::<DragonBonesInstance>(next)
+            .unwrap()
+            .armature,
+        index
+    );
+    let (child, _, _) = child_armature_root(&mut app);
+    assert_eq!(slot_visibility(&app, child), Visibility::Inherited);
+    assert_eq!(translation(&app, child), Vec3::new(8.0, 3.0, 2.0));
+}

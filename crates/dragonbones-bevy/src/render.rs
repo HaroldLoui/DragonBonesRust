@@ -90,36 +90,6 @@ fn slot_parent_surface(armature: &Armature, slot: &Slot) -> Option<BoneIdx> {
 /// Mirrors the reference adapters (`EgretSlot.ts:504-522`): for a surface mesh
 /// each vertex is transformed by `Surface._getGlobalTransformMatrix(x, y)` and
 /// the result lives in armature space, so the slot transform must be identity.
-fn surface_positions(
-    armature: &Armature,
-    surface: BoneIdx,
-    base_positions: &[[f32; 3]],
-    deform: &[f64],
-) -> Vec<[f32; 3]> {
-    let Some(bone) = armature.bones.get(surface.index()) else {
-        return base_positions.to_vec();
-    };
-    base_positions
-        .iter()
-        .enumerate()
-        .map(|(index, base)| {
-            let mut x = base[0] as f64;
-            let mut y = base[1] as f64;
-            if deform.len() >= index * 2 + 2 {
-                x += deform[index * 2];
-                y += deform[index * 2 + 1];
-            }
-            let matrix = bone.get_global_transform_matrix(x, y);
-            [
-                (matrix.a * x + matrix.c * y + matrix.tx) as f32,
-                (matrix.b * x + matrix.d * y + matrix.ty) as f32,
-                0.0,
-            ]
-        })
-        .collect()
-}
-
-/// Recomputes surface-mesh vertices from the current Surface lattice.
 pub(crate) fn update_surface_positions(
     data: &mut UnskinnedMeshData,
     armature: &Armature,
@@ -129,13 +99,25 @@ pub(crate) fn update_surface_positions(
     let Some(surface) = data.surface else {
         return;
     };
+    let Some(bone) = armature.bones.get(surface.index()) else {
+        write_positions(mesh, &data.base_positions);
+        return;
+    };
     data.positions.clear();
-    data.positions.extend(surface_positions(
-        armature,
-        surface,
-        &data.base_positions,
-        deform,
-    ));
+    for (index, base) in data.base_positions.iter().enumerate() {
+        let mut x = base[0] as f64;
+        let mut y = base[1] as f64;
+        if deform.len() >= index * 2 + 2 {
+            x += deform[index * 2];
+            y += deform[index * 2 + 1];
+        }
+        let matrix = bone.get_global_transform_matrix(x, y);
+        data.positions.push([
+            (matrix.a * x + matrix.c * y + matrix.tx) as f32,
+            (matrix.b * x + matrix.d * y + matrix.ty) as f32,
+            0.0,
+        ]);
+    }
     write_positions(mesh, &data.positions);
 }
 
@@ -308,11 +290,7 @@ fn build_slot_geometry(
         if let Some(surface) = slot_parent_surface(armature, slot) {
             // Surface mesh: per-vertex Surface warp in armature space.
             data.surface = Some(surface);
-            let positions =
-                surface_positions(armature, surface, &data.base_positions, slot_deform(slot));
-            data.positions.clear();
-            data.positions.extend_from_slice(&positions);
-            write_positions(&mut mesh, &positions);
+            update_surface_positions(&mut data, armature, slot_deform(slot), &mut mesh);
             return (mesh, SlotRenderKind::ArmatureSpace, None, Some(data));
         }
         update_unskinned_positions(&mut data, slot_deform(slot), &mut mesh);

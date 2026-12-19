@@ -38,7 +38,7 @@ pub struct DragonBonesRuntime {
 
 /// What the adapter owns on behalf of one armature instance.
 pub(crate) struct ArmatureBinding {
-    root: Entity,
+    pub(crate) root: Entity,
     slots: Vec<Entity>,
     meshes: Vec<Handle<Mesh>>,
     /// Every `(atlas image, blend mode)` material key this armature acquired,

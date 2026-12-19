@@ -24,6 +24,9 @@
 //! cargo bench -p dragonbones-bevy -- --sample-size 10 --warm-up-time 1 --measurement-time 2
 //! ```
 
+#[path = "../tests/common/child_rig.rs"]
+mod child_rig;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -229,6 +232,30 @@ fn bench_static(c: &mut Criterion) {
     group.finish();
 }
 
+/// The arena retains its high-water mark after a scene unloads. Include the
+/// same live count before and after a peak, alongside a deeper hierarchy.
+fn bench_nested(c: &mut Criterion) {
+    let mut group = c.benchmark_group("sync/nested");
+    for (peak, live, depth) in [(1, 1, 2), (100, 100, 2), (1024, 1, 2), (10, 10, 16)] {
+        let mut app = test_app(true);
+        let request = child_rig::install(&mut app, &child_rig::chain(depth));
+        let roots: Vec<_> = (0..peak)
+            .map(|_| app.world_mut().spawn(request.clone()).id())
+            .collect();
+        app.update();
+        for entity in &roots[live..] {
+            app.world_mut().entity_mut(*entity).despawn();
+        }
+        app.update();
+        app.update();
+        let runtime = app.world().get_non_send::<DragonBonesRuntime>().unwrap();
+        assert_eq!(runtime.bound_armature_count(), live * depth);
+        let label = format!("depth_{depth}/live_{live}/peak_{peak}");
+        group.bench_function(label, |b| b.iter(|| run_sync(&mut app)));
+    }
+    group.finish();
+}
+
 fn bench_advance(c: &mut Criterion) {
     let mut group = c.benchmark_group("advance");
     for rig in RIGS {
@@ -266,6 +293,7 @@ criterion_group!(
     benches,
     bench_baseline,
     bench_static,
+    bench_nested,
     bench_advance,
     bench_animated
 );

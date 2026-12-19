@@ -1774,9 +1774,8 @@ impl Slot {
     /// （raw/mesh 不回池、由工厂拥有），最后字段复位（:294-329 逐行）。
     ///
     /// 偏差：
-    /// - `_on_clear` 拿不到 [`RuntimeCtx`]（阶段 3 借用契约）→ 子骨架的 `dispose()`
-    ///   （TS:279）**只记 TODO**，由 arena dispose 路径（任务 6/7：dispose 骨架时
-    ///   经 `Slot::child_armature` 递归释放）承担；
+    /// - 子骨架由 `BaseFactory::dispose_armature_now` 统一回收。工厂在清空槽之前
+    ///   已收集当前子骨架和所有候选显示帧持有的子骨架。
     /// - DisplayFrame “回池”（TS:274 returnToPool → `_onClear`）在 Rust 为直接
     ///   drop/复位（D-3.1 池语义偏差：Bone/Slot/DisplayFrame 随 Armature 生灭）。
     pub fn on_clear(&mut self) {
@@ -1795,6 +1794,7 @@ impl Slot {
             let display = display_frame.display.unwrap_or(DisplayHandle::Null);
             if display != raw_display
                 && display != mesh_display
+                && !matches!(display, DisplayHandle::Armature(_))
                 && !dispose_display_list.contains(&display)
             {
                 dispose_display_list.push(display);
@@ -1803,18 +1803,7 @@ impl Slot {
 
         // :277-284
         for each_display in dispose_display_list {
-            if let DisplayHandle::Armature(child_idx) = each_display {
-                // TS:279 `eachDisplay.dispose()`——`_on_clear` 无 world 句柄（阶段 3
-                // 借用契约：自身骨架不在 arena），子骨架释放交给 arena dispose 路径。
-                // TODO 阶段 7 / arena 语义：dispose 骨架时经 `child_armature` 递归释放
-                log::warn!(
-                    "slot {}: child armature {} not disposed in on_clear (needs RuntimeCtx, Slot.ts:279)",
-                    self.slot_name,
-                    child_idx.0
-                );
-            } else {
-                self.adapter.dispose_display(each_display, true); // :282 isRelease = true
-            }
+            self.adapter.dispose_display(each_display, true); // :282 isRelease = true
         }
 
         // :286-292（raw/mesh 不回池，isRelease = false）

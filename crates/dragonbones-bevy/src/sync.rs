@@ -1,9 +1,7 @@
-use std::collections::{HashMap, HashSet};
-
 use bevy::math::Affine3A;
 use bevy::prelude::*;
 use bevy::sprite_render::MeshMaterial2d;
-use dragonbones_core::armature::{ArmatureIdx, Slot, SlotIdx};
+use dragonbones_core::armature::{Armature, ArmatureIdx, Slot};
 
 use crate::blend::DragonBonesBlend;
 use crate::hash::{armature_pose_hash, slot_visual_hash};
@@ -16,9 +14,41 @@ use crate::render::{
     update_surface_positions, update_unskinned_positions, update_weighted_positions,
 };
 use crate::runtime::{
-    DragonBonesBoneAttachment, DragonBonesChildArmature, DragonBonesInstance, DragonBonesRuntime,
-    DragonBonesSlot, DragonBonesSyncConfig,
+    ArmatureBinding, DragonBonesBoneAttachment, DragonBonesChildArmature, DragonBonesInstance,
+    DragonBonesRuntime, DragonBonesSlot, DragonBonesSyncConfig,
 };
+
+/// Frame-local lookups indexed by Core's arena. Keep capacity across frames,
+/// but clear only live entries even after a large scene has been unloaded.
+#[derive(Default)]
+pub(crate) struct SyncScratch {
+    child_links: Vec<(ArmatureIdx, DragonBonesChildArmature)>,
+    resolved: Vec<Option<(Affine3A, bool)>>,
+    dirty: Vec<bool>,
+    touched: Vec<usize>,
+}
+
+impl SyncScratch {
+    fn begin_frame(&mut self, len: usize) {
+        self.child_links.clear();
+        // Clear before truncating. Arena indices may be reused by new entities.
+        for i in self.touched.drain(..) {
+            self.resolved[i] = None;
+            self.dirty[i] = false;
+        }
+        self.resolved.resize(len, None);
+        self.dirty.resize(len, false);
+    }
+}
+
+fn slot_visible(armature: &Armature, slot: &Slot) -> bool {
+    slot.visible
+        && slot.display.is_some()
+        && armature
+            .bones
+            .get(slot.parent.index())
+            .is_some_and(|bone| bone.visible)
+}
 
 fn slot_world(root: Affine3A, slot: &Slot, local: bool) -> Affine3A {
     let mut world = if local {
@@ -30,55 +60,10 @@ fn slot_world(root: Affine3A, slot: &Slot, local: bool) -> Affine3A {
     world
 }
 
-/// B2 transform/color/visibility sync.
-///
-/// Runs in `PostUpdate` after Bevy's `TransformSystems::Propagate` and before
-/// `VisibilitySystems::VisibilityPropagate`/visibility checks/rendering. A slot's
-/// `GlobalTransform` is written by this system only, but Bevy's propagation would
-/// overwrite it with the placeholder `Transform` whenever the armature root
-/// moves, so a clean armature still has to be re-synced when its root transform
-/// changes.
-///
-/// Visibility follows Bevy's hierarchy instead of writing absolute
-/// `Visibility::Visible` values: a visible slot gets `Visibility::Inherited` and
-/// a hidden slot gets `Visibility::Hidden`, so hiding the armature root (or any
-/// ancestor) hides the whole subtree like any other Bevy entity. The root's own
-/// `Visibility` is part of the armature-level dirty check, so a `Visibility`
-/// toggle resyncs the slots with the concrete inherited/hidden values.
-///
-/// Two levels of work avoidance:
-///
-/// 1. **armature level** (see [`DragonBonesSyncConfig`]): each frame the adapter
-///    hashes the armature's pose and compares it with the root affine against the
-///    values stored in the armature binding. Idle armatures (paused animation,
-///    static props) skip the whole per-slot pass.
-/// 2. Each slot is addressed by its stable ID. Its cached draw rank supplies z.
-///
-/// Child-armature displays are resolved first: a child armature's world matrix
-/// is the owning slot's world matrix, and it is only visible when it is the
-/// slot's *current* display (`slot.child_armature`), matching the reference
-/// implementation where a slot shows exactly one display at a time.
-///
-/// The pose hash deliberately covers every input the slot pass reads (slot
-/// order, slot matrices, display frame + display data/texture content,
-/// visibility, colors, blend mode, bone matrices for skinned meshes,
-/// interpolated deform vertices) instead of relying on a dirty flag that every
-/// mutation site would have to remember to set.
-/// Reused per-frame scratch containers for [`sync_dragonbones`].
-///
-/// The system used to allocate a dozen `HashMap`/`HashSet`/`Vec` values every
-/// frame (even for clean armatures); they are now kept in a `Local` and cleared
-/// in place so the capacity survives across frames.
-#[derive(Default)]
-pub(crate) struct SyncScratch {
-    top_affines: HashMap<ArmatureIdx, Affine3A>,
-    top_visible: HashMap<ArmatureIdx, bool>,
-    child_links: Vec<(ArmatureIdx, Entity, ArmatureIdx, Entity)>,
-    parent_slot_info: HashMap<Entity, (ArmatureIdx, SlotIdx)>,
-    resolved: HashMap<ArmatureIdx, (Affine3A, bool)>,
-    dirty: HashSet<ArmatureIdx>,
-}
-
+/// Runs after transform propagation and before visibility checks. The effective
+/// root includes the top-level sorting offset, so a change in sorting reaches
+/// both the dirty check and every descendant without modifying the game root.
+/// Visible slots inherit visibility through Bevy's hierarchy.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn sync_dragonbones(
     mut scratch: Local<SyncScratch>,
@@ -96,7 +81,7 @@ pub(crate) fn sync_dragonbones(
         Without<DragonBonesSlot>,
     >,
     mut slots: Query<(
-        Entity,
+        &ChildOf,
         &DragonBonesSlot,
         &mut GlobalTransform,
         &mut Visibility,
@@ -109,283 +94,176 @@ pub(crate) fn sync_dragonbones(
     mut material_cache: ResMut<DragonBonesMaterials>,
 ) {
     let (factory, bindings) = runtime.split_mut();
+    scratch.begin_frame(factory.armatures.len());
     let SyncScratch {
-        top_affines,
-        top_visible,
         child_links,
-        parent_slot_info,
         resolved,
         dirty,
+        touched,
     } = &mut *scratch;
-    top_affines.clear();
-    top_visible.clear();
-    child_links.clear();
-    parent_slot_info.clear();
-    resolved.clear();
-    dirty.clear();
 
-    // 1) Top-level armature affines + effective root visibility, and the parent
-    //    links of every child-armature root.
-    for (entity, instance, global, visibility, child) in &mut roots {
-        let armature_idx = instance.armature;
-        match child {
-            Some(child) => {
-                child_links.push((armature_idx, entity, child.parent, child.parent_slot))
-            }
-            None => {
-                let mut affine = global.affine();
-                affine.translation.z += sorting.armature_z_step * armature_idx.index() as f32;
-                top_affines.insert(armature_idx, affine);
-                // Hiding the root has to hide the armature; ancestors are handled
-                // by Bevy's visibility propagation over the slot `Inherited`
-                // values. `Visible`/`Inherited` both mean "not hidden here".
-                let visible = !matches!(*visibility, Visibility::Hidden);
-                top_visible.insert(armature_idx, visible);
-            }
+    for (entity, instance, global, visibility, child) in &roots {
+        let idx = instance.armature;
+        if !matches!(factory.armatures.get(idx.index()), Some(Some(_)))
+            || !bindings
+                .get(&idx)
+                .is_some_and(|binding| binding.root == entity)
+        {
+            continue;
+        }
+        touched.push(idx.index());
+        if let Some(link) = child {
+            child_links.push((idx, *link));
+        } else {
+            let mut affine = global.affine();
+            affine.translation.z += sorting.armature_z_step * idx.index() as f32;
+            resolved[idx.index()] = Some((affine, *visibility != Visibility::Hidden));
         }
     }
 
-    // 2) Child-armature resolution (skipped entirely for the common no-child
-    //    case, which keeps idle armatures cheap).
-    if !child_links.is_empty() {
-        // Slot identity of the parent slots used by child armatures.
-        let wanted: HashSet<Entity> = child_links.iter().map(|link| link.3).collect();
-        for (entity, slot_ref, _global, _visibility, _mesh, _material, _visual) in &mut slots {
-            if wanted.contains(&entity) {
-                parent_slot_info.insert(entity, (slot_ref.armature, slot_ref.slot));
+    // ECS iteration need not visit parents first. Retry only links waiting
+    // for a parent, and stop on broken or cyclic hierarchies.
+    while !child_links.is_empty() {
+        let previous = child_links.len();
+        child_links.retain(|&(child_idx, link)| {
+            let parent = link.parent.index();
+            let Some(&Some((affine, visible))) = resolved.get(parent) else {
+                return true;
+            };
+            let Ok((owner, slot_ref, ..)) = slots.get(link.parent_slot) else {
+                return false;
+            };
+            if slot_ref.armature != link.parent
+                || !bindings
+                    .get(&link.parent)
+                    .is_some_and(|b| b.root == owner.parent())
+            {
+                return false;
             }
-        }
-    }
-    resolved.extend(top_affines.iter().map(|(armature, affine)| {
-        (
-            *armature,
-            (*affine, top_visible.get(armature).copied().unwrap_or(true)),
-        )
-    }));
-    let mut remaining = std::mem::take(child_links);
-    while !remaining.is_empty() {
-        let mut progressed = false;
-        let mut next = Vec::with_capacity(remaining.len());
-        for (child_idx, child_root, parent_idx, parent_slot) in remaining {
-            let Some(&(parent_affine, parent_visible)) = resolved.get(&parent_idx) else {
-                next.push((child_idx, child_root, parent_idx, parent_slot));
-                continue;
+            let Some(armature) = &factory.armatures[parent] else {
+                return false;
             };
-            let Some(&(slot_armature, slot_idx)) = parent_slot_info.get(&parent_slot) else {
-                continue;
+            let Some(slot) = armature.slots.get(slot_ref.slot.index()) else {
+                return false;
             };
-            let Some(armature) = factory
-                .armatures
-                .get(slot_armature.index())
-                .and_then(Option::as_ref)
-            else {
-                continue;
-            };
-            let Some(slot) = armature.slots.get(slot_idx.index()) else {
-                continue;
-            };
-            let slot_world = slot_world(parent_affine, slot, true);
-            let parent_bone_visible = armature
-                .bones
-                .get(slot.parent.index())
-                .is_none_or(|bone| bone.visible);
-            // Official semantics: a slot displays exactly one display at a time,
-            // so only the currently selected child armature may be visible.
             let active = slot.child_armature == Some(child_idx);
-            let slot_visible =
-                slot.visible && parent_bone_visible && slot.display.is_some() && active;
-            resolved.insert(child_idx, (slot_world, parent_visible && slot_visible));
-            progressed = true;
-        }
-        if !progressed {
+            resolved[child_idx.index()] = Some((
+                slot_world(affine, slot, true),
+                visible && active && slot_visible(armature, slot),
+            ));
+            false
+        });
+        if child_links.len() == previous {
             break;
         }
-        remaining = next;
     }
 
-    // 3) Drive child-armature roots: world matrix = owning slot's world matrix,
-    //    visibility inherited through the parent chain.
-    for (_entity, instance, mut global, mut visibility, child) in &mut roots {
-        if child.is_none() {
+    // Child roots must be written even if no slot needs updating.
+    let mut any_dirty = false;
+    for (entity, instance, mut global, mut visibility, child) in &mut roots {
+        let idx = instance.armature;
+        let Some(binding) = bindings.get_mut(&idx).filter(|b| b.root == entity) else {
             continue;
+        };
+        let Some(&Some((affine, visible))) = resolved.get(idx.index()) else {
+            if child.is_some() {
+                visibility.set_if_neq(Visibility::Hidden);
+                binding.last_root = None;
+            }
+            continue;
+        };
+        // Transform propagation may have overwritten the slot transforms even
+        // if a simultaneous sorting change cancels the root's z movement.
+        let propagated = global.is_changed();
+        if child.is_some() {
+            write_global_transform(&mut global, affine);
+            visibility.set_if_neq(if visible {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            });
         }
-        let Some(&(affine, visible)) = resolved.get(&instance.armature) else {
-            continue;
-        };
-        write_global_transform(&mut global, affine);
-        let next_visibility = if visible {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-        if *visibility != next_visibility {
-            *visibility = next_visibility;
-        }
-    }
-
-    // 4) Compare the effective root, including the top-level sorting offset.
-    for (_, instance, global, ..) in &mut roots {
-        let armature_idx = instance.armature;
-        let Some(&(affine, visible)) = resolved.get(&armature_idx) else {
-            continue;
-        };
-        let Some(armature) = factory
-            .armatures
-            .get(armature_idx.index())
-            .and_then(Option::as_ref)
-        else {
-            continue;
-        };
-        let pose = armature_pose_hash(armature);
-        let Some(binding) = bindings.get_mut(&armature_idx) else {
-            continue;
-        };
-        let clean = if config.skip_clean_armatures {
-            if !global.is_changed()
+        if config.skip_clean_armatures {
+            let Some(armature) = &factory.armatures[idx.index()] else {
+                continue;
+            };
+            let pose = armature_pose_hash(armature);
+            if !propagated
                 && binding.last_root == Some(affine)
                 && binding.last_pose == Some(pose)
                 && binding.last_visible == Some(visible)
             {
-                true
-            } else {
-                binding.last_root = Some(affine);
-                binding.last_pose = Some(pose);
-                binding.last_visible = Some(visible);
-                false
+                continue;
             }
+            binding.last_root = Some(affine);
+            binding.last_pose = Some(pose);
+            binding.last_visible = Some(visible);
         } else {
-            // Invalidate the cached pose so flipping the switch back on cannot
-            // skip a frame that the disabled path left out of date.
+            // The first sync after re-enabling the optimization must run.
             binding.last_root = None;
             binding.last_pose = None;
             binding.last_visible = None;
-            false
-        };
-        if !clean {
-            dirty.insert(armature_idx);
         }
+        dirty[idx.index()] = true;
+        any_dirty = true;
     }
-    // 5) Per-slot pass for dirty armatures.
-    for (
-        _entity,
-        slot_ref,
-        mut global,
-        mut visibility,
-        mut mesh_handle,
-        mut material,
-        mut visual,
-    ) in &mut slots
+    if !any_dirty {
+        return;
+    }
+
+    for (owner, slot_ref, mut global, mut visibility, mut mesh_handle, mut material, mut visual) in
+        &mut slots
     {
-        if !dirty.contains(&slot_ref.armature) {
+        let idx = slot_ref.armature.index();
+        if dirty.get(idx) != Some(&true) {
             continue;
         }
-        let Some(&(root_affine, armature_visible)) = resolved.get(&slot_ref.armature) else {
+        let Some((root_affine, armature_visible)) = resolved[idx] else {
             continue;
         };
-        let Some(armature) = factory
-            .armatures
-            .get(slot_ref.armature.index())
-            .and_then(Option::as_ref)
+        let Some(binding) = bindings
+            .get_mut(&slot_ref.armature)
+            .filter(|b| b.root == owner.parent())
         else {
+            continue;
+        };
+        let Some(armature) = &factory.armatures[idx] else {
             continue;
         };
         let Some(slot) = armature.slots.get(slot_ref.slot.index()) else {
             continue;
         };
         debug_assert_eq!(slot.idx, slot_ref.slot);
-
-        let parent_visible = armature
-            .bones
-            .get(slot.parent.index())
-            .is_none_or(|bone| bone.visible);
-        let visible = armature_visible && slot.visible && parent_visible && slot.display.is_some();
-        // Visible slots inherit (so hiding an ancestor hides them); hidden slots
-        // are explicit so they stay hidden even when the root is visible.
-        let next_visibility = if visible {
+        visibility.set_if_neq(if armature_visible && slot_visible(armature, slot) {
             Visibility::Inherited
         } else {
             Visibility::Hidden
-        };
-        if *visibility != next_visibility {
-            *visibility = next_visibility;
-        }
+        });
 
-        // A runtime replace can move the slot to a different atlas page. The
-        // core records the page identity; refresh the slot's image/size before
-        // the mesh rebuild and swap the shared material.
+        // Resolve the new atlas before building geometry. Most dirty poses
+        // only move a slot and can keep their current image handle.
         let mut atlas_page_changed = false;
         if let Some((image, size)) = slot
             .texture_atlas_ref()
-            .and_then(|atlas| {
-                bindings.get(&slot_ref.armature).and_then(|binding| {
-                    binding
-                        .atlas_sets
-                        .get(&atlas.name)
-                        .and_then(|pages| pages.get(atlas.index))
-                })
-            })
-            .map(|(image, size)| (image.clone(), *size))
-            && (visual.atlas_image != image || visual.atlas_size != size)
+            .and_then(|atlas| binding.atlas_sets.get(&atlas.name)?.get(atlas.index))
+            && (visual.atlas_image != *image || visual.atlas_size != *size)
         {
-            if let Some(dynamic) = visual.offset_material.clone() {
-                if let Some(mut asset) = materials.get_mut(&dynamic) {
-                    asset.texture = image.clone();
-                }
-                *material = MeshMaterial2d(dynamic);
-            } else {
-                let key = MaterialKey::new(&image, visual.blend);
-                let held = bindings
-                    .get(&slot_ref.armature)
-                    .is_some_and(|binding| binding.materials.contains(&key));
-                let handle = if held {
-                    material_cache.handle(key)
-                } else {
-                    let handle = material_cache.acquire(&image, visual.blend, &mut materials);
-                    if let Some(binding) = bindings.get_mut(&slot_ref.armature) {
-                        binding.materials.insert(key);
-                    }
-                    Some(handle)
-                };
-                if let Some(handle) = handle {
-                    *material = MeshMaterial2d(handle);
-                }
-            }
-            visual.atlas_image = image;
-            visual.atlas_size = size;
+            visual.atlas_image = image.clone();
+            visual.atlas_size = *size;
             atlas_page_changed = true;
         }
-
-        // The slot's blend mode is part of the pose hash, so a runtime change
-        // marks the armature dirty and lands here: swap to the shared material
-        // of the new `(atlas page, blend)` pair. `binding.materials` is updated
-        // immediately, so several slots switching to the same new blend in one
-        // frame only acquire the shared material once.
         let blend = DragonBonesBlend::from_core(slot.blend_mode);
-        if visual.blend != blend {
-            if let Some(dynamic) = visual.offset_material.clone() {
-                if let Some(mut asset) = materials.get_mut(&dynamic) {
-                    asset.blend = blend;
-                }
-                *material = MeshMaterial2d(dynamic);
-            } else {
-                let key = MaterialKey::new(&visual.atlas_image, blend);
-                let held = bindings
-                    .get(&slot_ref.armature)
-                    .is_some_and(|binding| binding.materials.contains(&key));
-                let next = if held {
-                    material_cache.handle(key)
-                } else {
-                    let handle = material_cache.acquire(&visual.atlas_image, blend, &mut materials);
-                    if let Some(binding) = bindings.get_mut(&slot_ref.armature) {
-                        binding.materials.insert(key);
-                    }
-                    Some(handle)
-                };
-                if let Some(handle) = next {
-                    *material = MeshMaterial2d(handle);
-                }
-            }
+        let offset = slot_color_offset(slot);
+        if atlas_page_changed || visual.blend != blend || visual.color_offset != offset {
             visual.blend = blend;
+            visual.color_offset = offset;
+            sync_material(
+                &mut visual,
+                &mut material,
+                binding,
+                &mut materials,
+                &mut material_cache,
+            );
         }
 
         // Per-slot tint lives in the mesh vertex color attribute, so every slot
@@ -451,58 +329,53 @@ pub(crate) fn sync_dragonbones(
             apply_vertex_color(&mut mesh, color);
             visual.color = color;
         }
+    }
+}
 
-        // DragonBones color offset lives in the material (a uniform cannot be
-        // per-slot on a shared material). Zero-offset slots keep the shared
-        // material; non-zero slots get one dedicated material whose uniform is
-        // updated in place.
-        let color_offset = slot_color_offset(slot);
-        if visual.color_offset != color_offset {
-            if color_offset != Vec4::ZERO {
-                if let Some(handle) = visual.offset_material.clone() {
-                    if let Some(mut asset) = materials.get_mut(&handle) {
-                        asset.color_offset = color_offset;
-                    }
-                    *material = MeshMaterial2d(handle);
-                } else {
-                    let handle = materials.add(DragonBonesMaterial {
-                        texture: visual.atlas_image.clone(),
-                        blend: visual.blend,
-                        color_offset,
-                    });
-                    if let Some(binding) = bindings.get_mut(&slot_ref.armature) {
-                        binding.dynamic_materials.push(handle.clone());
-                    }
-                    visual.offset_material = Some(handle.clone());
-                    *material = MeshMaterial2d(handle);
+/// Resolve simultaneous page, blend and offset changes once. A binding owns
+/// one reference per shared material until teardown. Nonzero offsets use a
+/// dedicated uniform for this slot.
+fn sync_material(
+    visual: &mut DragonBonesSlotVisual,
+    material: &mut MeshMaterial2d<DragonBonesMaterial>,
+    binding: &mut ArmatureBinding,
+    materials: &mut Assets<DragonBonesMaterial>,
+    cache: &mut DragonBonesMaterials,
+) {
+    let image = &visual.atlas_image;
+    if visual.color_offset != Vec4::ZERO {
+        if let Some(handle) = &visual.offset_material {
+            if let Some(mut asset) = materials.get_mut(handle) {
+                if asset.texture != *image {
+                    asset.texture = image.clone();
                 }
-            } else if let Some(handle) = visual.offset_material.take() {
-                materials.remove(handle.id());
-                if let Some(binding) = bindings.get_mut(&slot_ref.armature) {
-                    binding
-                        .dynamic_materials
-                        .retain(|dynamic| dynamic.id() != handle.id());
-                }
-                let key = MaterialKey::new(&visual.atlas_image, visual.blend);
-                let held = bindings
-                    .get(&slot_ref.armature)
-                    .is_some_and(|binding| binding.materials.contains(&key));
-                let shared = if held {
-                    material_cache.handle(key)
-                } else {
-                    let handle =
-                        material_cache.acquire(&visual.atlas_image, visual.blend, &mut materials);
-                    if let Some(binding) = bindings.get_mut(&slot_ref.armature) {
-                        binding.materials.insert(key);
-                    }
-                    Some(handle)
-                };
-                if let Some(shared) = shared {
-                    *material = MeshMaterial2d(shared);
-                }
+                asset.blend = visual.blend;
+                asset.color_offset = visual.color_offset;
             }
-            visual.color_offset = color_offset;
+        } else {
+            let handle = materials.add(DragonBonesMaterial {
+                texture: image.clone(),
+                blend: visual.blend,
+                color_offset: visual.color_offset,
+            });
+            binding.dynamic_materials.push(handle.clone());
+            visual.offset_material = Some(handle.clone());
+            *material = MeshMaterial2d(handle);
         }
+        return;
+    }
+
+    if let Some(handle) = visual.offset_material.take() {
+        materials.remove(handle.id());
+        binding
+            .dynamic_materials
+            .retain(|dynamic| dynamic.id() != handle.id());
+    }
+    let key = MaterialKey::new(image, visual.blend);
+    if binding.materials.insert(key) {
+        *material = MeshMaterial2d(cache.acquire(image, visual.blend, materials));
+    } else if let Some(handle) = cache.handle(key) {
+        *material = MeshMaterial2d(handle);
     }
 }
 
