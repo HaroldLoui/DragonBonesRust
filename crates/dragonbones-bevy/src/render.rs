@@ -176,8 +176,19 @@ pub struct DragonBonesSlotVisual {
 /// colors are linear-space, hence `Color::to_linear`.
 pub(crate) fn apply_vertex_color(mesh: &mut Mesh, color: Color) {
     let value = color.to_linear().to_f32_array();
-    let vertex_count = mesh.count_vertices();
-    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![value; vertex_count]);
+    // count_vertices also considers a stale color buffer, so use the
+    // position count when repairing an attribute of the wrong length.
+    let vertex_count = mesh
+        .attribute(Mesh::ATTRIBUTE_POSITION)
+        .map_or_else(|| mesh.count_vertices(), VertexAttributeValues::len);
+    if let Some(VertexAttributeValues::Float32x4(colors)) =
+        mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR)
+        && colors.len() == vertex_count
+    {
+        colors.fill(value);
+    } else {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![value; vertex_count]);
+    }
 }
 
 /// Spawn one slot entity under the armature root.
@@ -860,6 +871,28 @@ mod tests {
             rotated,
             ..TextureData::default()
         }
+    }
+
+    #[test]
+    fn tint_reuses_a_matching_buffer_and_repairs_incomplete_colors() {
+        fn colors(mesh: &Mesh) -> &[[f32; 4]] {
+            match mesh.attribute(Mesh::ATTRIBUTE_COLOR) {
+                Some(VertexAttributeValues::Float32x4(values)) => values,
+                _ => panic!("expected vertex colors"),
+            }
+        }
+
+        let mut mesh = image_mesh(&synthetic_texture(false));
+        apply_vertex_color(&mut mesh, Color::WHITE);
+        let buffer = colors(&mesh).as_ptr();
+        let tint = Color::linear_rgba(0.25, 0.5, 0.75, 0.125);
+        apply_vertex_color(&mut mesh, tint);
+        assert_eq!(colors(&mesh).as_ptr(), buffer);
+        assert_eq!(colors(&mesh), &[tint.to_linear().to_f32_array(); 4]);
+
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[0.0_f32; 4]; 2]);
+        apply_vertex_color(&mut mesh, Color::WHITE);
+        assert_eq!(colors(&mesh), &[[1.0; 4]; 4]);
     }
 
     #[test]

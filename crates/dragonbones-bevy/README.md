@@ -142,6 +142,11 @@ the following steps.
 4. Call `BaseFactory::dispose_armature`. Core runs `on_clear` at the
    start of `advance_time` later in the same frame.
 
+For bulk removals the cleanup system builds a temporary lookup of roots and
+direct children. It checks each binding again before releasing it, so removing
+a parent and its descendants together releases their assets once. Sparse
+removals use the existing binding table directly.
+
 ## Optional image mesh sharing
 
 Sharing is off by default. Enable it after adding the plugin and before
@@ -215,6 +220,14 @@ draw order, transforms, display revisions, colors, blending, deform data and
 surface lattice vertices. Atlas commands invalidate affected bindings when a
 new bitmap uses the same layout. A depth change also marks the slot's
 `Mesh2d` as changed so Bevy 0.20 refreshes its retained transparent sort key.
+
+If only the root transform, sorting or visibility changes, the adapter still
+restores the slot transforms after Bevy propagation and updates visibility.
+It keeps the existing meshes and materials, including skinned vertices in
+armature space. This applies to any unchanged pose, including a repeated
+animation cache sample. A paused character can still receive a new pose and
+trigger a complete update. Tint changes reuse the vertex color buffer once
+the slot has a private mesh.
 
 The adapter resolves child roots each frame, reusing the link list and clearing
 only the arena indices touched last frame. Clean slots still check for
@@ -313,11 +326,13 @@ cargo test --locked -p dragonbones-bevy --test render_gpu -- --ignored
 
 The release example reports visible slots, mesh count, transparent batches
 and frame times. Run it with and without `--share`. Add `--bands` for a
-separate root depth per character. The lifecycle bench reports spawn,
-initial update, despawn and cleanup separately.
+separate root depth per character. Use `--move` for moving roots and
+`--pause` to pause playback after setup. The lifecycle bench reports spawn,
+initial update, despawn and cleanup separately for partial and full removal.
 
 ```text
 cargo run --release -p dragonbones-bevy --example mesh_sharing -- Dragon --share
+cargo run --release -p dragonbones-bevy --example mesh_sharing -- Rooster --share --move --pause
 cargo bench -p dragonbones-bevy --bench lifecycle
 ```
 

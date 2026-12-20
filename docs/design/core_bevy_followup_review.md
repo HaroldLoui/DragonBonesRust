@@ -1,6 +1,8 @@
 # Core 与 Bevy 第二轮性能评估
 
-2026-12-20。基线是 [图片池和游标优化实施后](bevy_mesh_sharing_and_runtime_optimization.md#implementation)的未提交工作区，HEAD 为 `6547d3b`。下面的候选只在隔离副本中试验，主工作区的运行时行为未变。
+2026-12-20。第 1～6 节记录隔离副本中的原型，基线是[图片池和游标优化实施后](bevy_mesh_sharing_and_runtime_optimization.md#implementation)的工作区，现已提交为 `8cc88fd`。源码行号以该提交为准。
+
+**实施状态**　Bevy 的五项改动已在工作区实现，见[第 7 节](#implementation)。Core 插值候选暂缓。
 
 **建议先修复姿势变化漏检，再拆分变换与几何更新。** 收益最大的是姿势已经静止、角色根仍在移动的蒙皮场景。正常播放时，优先考虑姿势检查与绑定查找。批量回收只在退场集中的场景启用。Core 本轮候选的收益较小，且有重复出现的短动画退化。
 
@@ -82,3 +84,42 @@ Linux x86-64、Ryzen 7 6800H、Radeon 680M、Mesa RADV 26.3.2、Rust 1.100.1、B
 Bevy 组合原型包含姿势指纹、绑定表、根变换分离、颜色复用和临时回收索引。Release 测试通过 82 项，另跑离屏测试通过。五组动画含根移动和暂停恢复，合计 900 帧，34,920 条插槽记录与 452,204 个顶点在共享开关两种模式下均与强制同步基准一致。Core 候选独立运行 Release 测试通过 312 项，未重跑默认忽略的 JS 审计。两层候选尚未合并。组合原型的普通移动播放仍需复测，关闭共享时 100 个移动 Dragon 在 5 轮中有 3 轮较慢，中位数增加 3.7%。
 
 本地复核包为 `target/perf2/review.zip`，含最小复现、实验补丁、原始样本和测试日志。补丁以本轮起点的未提交工作区为基础，彼此可能覆盖相同文件，不能按文件名顺次叠加。
+
+<a id="implementation"></a>
+
+## 7. Bevy 实现与复测
+
+[姿势指纹](../../crates/dragonbones-bevy/src/hash.rs)按槽与骨骼分别计算，再有序汇总。累积值在混入下一项前旋转，槽身份、绘制排名和父骨索引都参与计算。[符号变化回归](../../crates/dragonbones-bevy/tests/child_armature.rs)覆盖单轴、双轴变号，修复前可复现，修复后位置与 Core 一致。仍使用 64 位指纹，无法排除所有碰撞。
+
+[同步系统](../../crates/dragonbones-bevy/src/sync.rs)区分静止、仅变换与完整更新。仅变换时仍处理可见性、子根、槽矩阵和排序。图集与显示命令失效、槽归属变化、资产缺失或句柄被替换时仍更新显示。关闭跳过和重新启用的首帧都执行完整同步。[调度测试](../../crates/dragonbones-bevy/tests/schedule.rs)使用真实变换传播。一个暂停的 Rooster 随根移动时，网格修改通知从 8 条降到 0 条，恢复播放后再次写入。
+
+[绑定表与回收](../../crates/dragonbones-bevy/src/runtime.rs)对内部整数键采用 Bevy 的 HashMap。每帧收到至少 8 条实例移除通知时，临时建立根实体和直接子骨架索引。少于 8 条时直接扫描。该值是根据第 4 节稀疏移除对照选定的初始值，父子各计一次通知，不能直接换算成角色数。两条路径共用释放逻辑。[着色](../../crates/dragonbones-bevy/src/render.rs)在确认网格独占后复用颜色缓冲，缺失或长度不匹配时按位置属性长度重建。
+
+### 7.1 与 `8cc88fd` 的对照
+
+两边使用相同测试程序与第 6 节的硬件。Vulkan 离屏采用第 3 节的配置，开启图片共享，根持续移动。第 0 轮四组 RGBA 逐字节一致，其余 6 轮回读摘要一致。以下为每轮平均帧耗时的中位数。
+
+| 场景 | 基线 ms/帧 | 工作区 ms/帧 | 变化 | 更快轮数 |
+|---|---:|---:|---:|---:|
+| Rooster × 50，暂停 | 4.214 | 0.779 | −81.5% | 6/6 |
+| Rooster × 50，播放 | 4.257 | 4.243 | −0.3% | 3/6 |
+| Dragon × 100，暂停 | 1.036 | 0.923 | −10.9% | 6/6 |
+| Dragon × 100，播放 | 1.066 | 1.040 | −2.4% | 5/6 |
+
+收益主要集中在姿势不变的移动场景，Rooster 普通播放的差异在噪声范围内。用下面的命令复测暂停移动，去掉 `--pause` 可测普通播放。
+
+```bash
+cargo run --release -p dragonbones-bevy --example mesh_sharing -- Rooster --share --move --pause
+cargo bench -p dragonbones-bevy --bench lifecycle
+cargo test --release -p dragonbones-bevy --test render_gpu -- --ignored
+```
+
+无渲染完整更新关闭共享，使用 TransformPlugin，取 5 轮中位数。根固定时 Dragon / walk、PlantAnimate / Shoot 和 Rooster / eat 分别降低 4.4%、4.5% 和 1.5%。根移动且使用 24 Hz 缓存时，Dragon 和 Rooster 分别降低 11.2% 和 24.7%。高频透明度变化时分别降低 8.6% 和 6.0%。这些是五项改动合用的结果。
+
+[装卸基准](../../crates/dragonbones-bevy/benches/lifecycle.rs)分别统计创建、首次更新、删除和清理。开启共享、4,000 组父子骨架全部退出时，清理所在的 Update 从 140.61 降到 58.89 ms，5 轮均更快。1,000 组只退出 1 组时，从 0.613 增至 0.616 ms，5 轮中仅 2 轮更快。大量集中退场仍可能超出游戏单帧预算。
+
+### 7.2 验证记录
+
+以基线关闭共享、强制同步为参照，工作区的 `share_image_meshes` 与 `skip_clean_armatures` 四种组合逐字节一致。每组采样 900 帧，含移动、暂停与恢复，覆盖 34,920 条插槽记录和 452,204 个顶点。原始数据与验证日志保存在本地 `target/followup/results.zip`。
+
+`cargo fmt --all --check`、全目标严格 Clippy 和 `git diff --check` 均通过。工作区测试通过 401 项，默认忽略 2 项。Bevy Release 测试通过 85 项，另行执行的 Vulkan 离屏测试也通过。本轮未改 Core，未重跑默认忽略的 JS 语料审计。

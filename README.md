@@ -188,6 +188,7 @@ cargo bench -p dragonbones-bevy   # 1/10/100 armature 的 sync（静态 vs 动�
 - [Bevy skew/适配设计调研](docs/design/bevy_skew_transform.md)
 - [动画帧缓存、骨骼遮罩与 Bevy 同步优化方案](docs/design/animation_cache_mask_sync.md)
 - [Bevy 图片网格共享与运行时性能优化实施计划](docs/design/bevy_mesh_sharing_and_runtime_optimization.md)
+- [Core 与 Bevy 第二轮性能评估及修复复测](docs/design/core_bevy_followup_review.md)
 - [性能与产品优化路线图](docs/optimization-roadmap.md)
 - [Bevy 适配层 README](crates/dragonbones-bevy/README.md)
 

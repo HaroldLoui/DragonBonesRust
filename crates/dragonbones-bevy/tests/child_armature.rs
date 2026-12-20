@@ -801,3 +801,87 @@ fn shared_quads_follow_slot_identity_when_draw_order_changes() {
             .is_empty()
     );
 }
+
+#[test]
+fn sign_changes_in_a_bone_and_its_slot_cannot_cancel_out() {
+    let (mut app, parent) = app_with_rig(child_rig::chain(2), Transform::default());
+    let child = descendant_chain(&mut app, parent)[0];
+    let instance = app.world().get::<DragonBonesInstance>(child).unwrap();
+    let id = instance.armature;
+    let slot = instance.slots[0];
+
+    // Flipping both signs changes two fields in each matrix. Flipping one
+    // still changes two fields across the bone and slot matrices together.
+    for (x, y) in [(5., 7.), (-5., -7.), (-5., 7.), (5., -7.)] {
+        {
+            let mut runtime = app
+                .world_mut()
+                .get_non_send_mut::<DragonBonesRuntime>()
+                .unwrap();
+            let arm = runtime.factory.armature_mut(id);
+            arm.animation.reset();
+            arm.bones[0].offset.x = x;
+            arm.bones[0].offset.y = y;
+            arm.bones[0].invalid_update();
+            runtime.factory.advance_one(id, 0.);
+            let matrix = runtime.factory.armature(id).slots[0].global_transform_matrix;
+            assert_eq!((matrix.tx, matrix.ty), (x, y));
+        }
+        app.world_mut().run_schedule(PostUpdate);
+        assert_eq!(
+            translation(&app, slot).truncate(),
+            Vec2::new(x as f32, y as f32)
+        );
+    }
+}
+
+#[test]
+fn batched_removals_preserve_surviving_trees_and_release_each_slot_once() {
+    for share in [false, true] {
+        let (mut app, survivor) = build_rig(child_rig::chain(3), Transform::default(), share, true);
+        let request = app
+            .world()
+            .get::<DragonBonesArmature>(survivor)
+            .unwrap()
+            .clone();
+        let roots: Vec<_> = (0..12)
+            .map(|_| app.world_mut().spawn(request.clone()).id())
+            .collect();
+        app.update();
+        let leaf = descendant_chain(&mut app, survivor)[1];
+        let leaf_slot = app.world().get::<DragonBonesInstance>(leaf).unwrap().slots[0];
+        let image = app.world().get::<Mesh2d>(leaf_slot).unwrap().0.id();
+
+        // Some descendants emit their own removal notifications. Removing
+        // just the instance from other roots leaves the subtree to cleanup.
+        for (i, root) in roots.into_iter().enumerate() {
+            if i % 2 == 0 {
+                app.world_mut().entity_mut(root).despawn();
+            } else {
+                app.world_mut()
+                    .entity_mut(root)
+                    .remove::<(DragonBonesArmature, DragonBonesInstance)>();
+            }
+        }
+        app.update();
+        app.update();
+        let runtime = app.world().get_non_send::<DragonBonesRuntime>().unwrap();
+        assert_eq!(runtime.bound_armature_count(), 3);
+        assert_eq!(runtime.factory.armatures.iter().flatten().count(), 3);
+        let meshes = app.world().resource::<Assets<Mesh>>();
+        assert_eq!(meshes.len(), 3);
+        assert!(meshes.contains(image));
+        assert_eq!(app.world().get::<Mesh2d>(leaf_slot).unwrap().0.id(), image);
+
+        app.world_mut().entity_mut(survivor).despawn();
+        app.update();
+        assert!(app.world().resource::<Assets<Mesh>>().is_empty());
+        assert!(
+            app.world()
+                .resource::<Assets<dragonbones_bevy::DragonBonesMaterial>>()
+                .is_empty()
+        );
+        let runtime = app.world().get_non_send::<DragonBonesRuntime>().unwrap();
+        assert!(runtime.factory.data_map.is_empty() && runtime.factory.atlas_map.is_empty());
+    }
+}

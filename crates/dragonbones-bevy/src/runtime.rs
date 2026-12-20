@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use bevy::asset::AssetApp;
 use bevy::camera::visibility::VisibilitySystems;
+use bevy::ecs::entity::EntityHashMap;
 use bevy::math::Affine3A;
+use bevy::platform::collections::HashMap as BevyHashMap;
 use bevy::prelude::*;
 use bevy::sprite_render::Material2dPlugin;
 use bevy::transform::TransformSystems;
@@ -20,6 +22,8 @@ use crate::player::{DragonBonesCommand, apply_dragonbones_commands};
 use crate::render;
 use crate::sync;
 
+type ArmatureBindings = BevyHashMap<ArmatureIdx, ArmatureBinding>;
+
 /// Non-send runtime state. `BaseFactory` contains trait objects
 /// (`Box<dyn ArmatureProxy>`, `Box<dyn EventDispatcher>`) without `Send` bounds,
 /// so it is stored as a Bevy non-send resource and only touched from the main
@@ -33,7 +37,7 @@ pub struct DragonBonesRuntime {
     pub share_image_meshes: bool,
     /// Adapter bookkeeping for every built armature, used to release core and
     /// GPU state when the root entity is despawned.
-    pub(crate) bindings: HashMap<ArmatureIdx, ArmatureBinding>,
+    pub(crate) bindings: ArmatureBindings,
     /// `factory.data_map` / `factory.atlas_map` reference counts. The adapter
     /// registers one entry per unique asset handle; the entry is removed with
     /// the last armature that used it.
@@ -145,6 +149,8 @@ pub struct DragonBonesBoneAttachment {
 pub struct DragonBonesSyncConfig {
     /// Skip slot updates when the pose, effective root transform and visibility
     /// are unchanged and propagation has left the slot transforms intact.
+    /// A root-only change restores world transforms and visibility without
+    /// rewriting the pose's geometry or materials.
     /// Set to `false` to update every slot without hashing. Re-enabling this
     /// option starts with one full sync.
     pub skip_clean_armatures: bool,
@@ -182,9 +188,7 @@ impl DragonBonesRuntime {
     /// Splits the runtime into the core factory and the adapter bindings so the
     /// sync system can hold an immutable factory borrow and a mutable bindings
     /// borrow at the same time.
-    pub(crate) fn split_mut(
-        &mut self,
-    ) -> (&BaseFactory, &mut HashMap<ArmatureIdx, ArmatureBinding>) {
+    pub(crate) fn split_mut(&mut self) -> (&BaseFactory, &mut ArmatureBindings) {
         (&self.factory, &mut self.bindings)
     }
 
@@ -453,6 +457,27 @@ impl Plugin for DragonBonesPlugin {
     }
 }
 
+/// Built only on frames with a burst of removal notifications. The live
+/// bindings remain authoritative when both a parent and a child are removed.
+struct RemovalIndex {
+    roots: EntityHashMap<ArmatureIdx>,
+    children: BevyHashMap<ArmatureIdx, Vec<ArmatureIdx>>,
+}
+
+impl RemovalIndex {
+    fn new(bindings: &ArmatureBindings) -> Self {
+        let mut roots = EntityHashMap::with_capacity(bindings.len());
+        let mut children = BevyHashMap::<_, Vec<_>>::default();
+        for (&id, binding) in bindings {
+            roots.insert(binding.root, id);
+            if let Some(parent) = binding.parent {
+                children.entry(parent).or_default().push(id);
+            }
+        }
+        Self { roots, children }
+    }
+}
+
 /// Releases the core armature tree, its meshes and its shared atlas materials
 /// when a root entity (or at least its [`DragonBonesInstance`]) disappears.
 ///
@@ -472,12 +497,25 @@ fn cleanup_armatures(
     mut material_cache: ResMut<DragonBonesMaterials>,
     mut image_pool: ResMut<ImageMeshPool>,
 ) {
+    // One parent/child pair can emit two notifications. For sparse removals
+    // a few linear scans cost less than indexing the whole scene.
+    const MIN_REMOVAL_EVENTS_FOR_INDEX: usize = 8;
+    let index = (removed.len() >= MIN_REMOVAL_EVENTS_FOR_INDEX)
+        .then(|| RemovalIndex::new(&runtime.bindings));
+    let mut stack = Vec::new();
     for entity in removed.read() {
-        let Some(root_armature) = runtime
+        let root = match &index {
+            Some(index) => index.roots.get(&entity).copied(),
+            None => runtime
+                .bindings
+                .iter()
+                .find_map(|(&id, b)| (b.root == entity).then_some(id)),
+        };
+        let Some(root_armature) = root else { continue };
+        let Some(binding) = runtime
             .bindings
-            .iter()
-            .find(|(_, binding)| binding.root == entity)
-            .map(|(armature_idx, _)| *armature_idx)
+            .get(&root_armature)
+            .filter(|b| b.root == entity)
         else {
             continue;
         };
@@ -486,10 +524,7 @@ fn cleanup_armatures(
         // factory registrations, keep the core armature alive (the parent slot's
         // display still references it and core disposes it with the parent), and
         // warn because the adapter cannot respawn it until the parent is rebuilt.
-        let dispose_root = runtime
-            .bindings
-            .get(&root_armature)
-            .is_none_or(|binding| binding.parent.is_none());
+        let dispose_root = binding.parent.is_none();
         if !dispose_root {
             warn!(
                 "DragonBones: child armature root {:?} was removed directly; releasing its subtree, but it will not be respawned until the parent armature is rebuilt",
@@ -497,22 +532,25 @@ fn cleanup_armatures(
             );
         }
 
-        // Collect the armature and every child-armature binding below it.
-        let mut subtree = Vec::new();
-        let mut stack = vec![root_armature];
-        while let Some(current) = stack.pop() {
-            subtree.push(current);
-            for (armature_idx, binding) in &runtime.bindings {
-                if binding.parent == Some(current) {
-                    stack.push(*armature_idx);
-                }
-            }
-        }
-
-        for armature_idx in subtree {
+        // Taking the binding before traversing its children makes every
+        // later notification for this subtree a no-op.
+        stack.push(root_armature);
+        while let Some(armature_idx) = stack.pop() {
             let Some(binding) = runtime.bindings.remove(&armature_idx) else {
                 continue;
             };
+            if let Some(index) = &index {
+                if let Some(children) = index.children.get(&armature_idx) {
+                    stack.extend_from_slice(children);
+                }
+            } else {
+                stack.extend(
+                    runtime
+                        .bindings
+                        .iter()
+                        .filter_map(|(&id, b)| (b.parent == Some(armature_idx)).then_some(id)),
+                );
+            }
             for (_, mesh) in &binding.slots {
                 image_pool.release(mesh.id(), &mut meshes);
             }

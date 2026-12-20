@@ -8,7 +8,17 @@ use bevy::prelude::*;
 use dragonbones_bevy::{DragonBonesMaterial, DragonBonesPlugin, DragonBonesRuntime};
 use std::time::Instant;
 
-fn measure(pairs: usize, share: bool) {
+// Parent placeholders stay private, child images may share one asset.
+fn mesh_count(pairs: usize, share: bool) -> usize {
+    pairs
+        + if share {
+            usize::from(pairs != 0)
+        } else {
+            pairs
+        }
+}
+
+fn measure(pairs: usize, removed: usize, share: bool) {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
         .add_plugins(AssetPlugin::default())
@@ -30,8 +40,7 @@ fn measure(pairs: usize, share: bool) {
     app.update();
     let setup = start.elapsed().as_nanos();
     let meshes = app.world().resource::<Assets<Mesh>>().len();
-    // Parent placeholders stay private, child images may share one asset.
-    assert_eq!(meshes, pairs + if share { 1 } else { pairs });
+    assert_eq!(meshes, mesh_count(pairs, share));
     assert_eq!(
         app.world()
             .get_non_send::<DragonBonesRuntime>()
@@ -41,7 +50,7 @@ fn measure(pairs: usize, share: bool) {
     );
     app.update();
     let start = Instant::now();
-    for entity in roots {
+    for entity in roots.into_iter().take(removed) {
         app.world_mut().entity_mut(entity).despawn();
     }
     let despawn = start.elapsed().as_nanos();
@@ -49,22 +58,33 @@ fn measure(pairs: usize, share: bool) {
     app.world_mut().run_schedule(Update);
     let cleanup = start.elapsed().as_nanos();
     let runtime = app.world().get_non_send::<DragonBonesRuntime>().unwrap();
-    assert_eq!(runtime.bound_armature_count(), 0);
-    assert!(runtime.factory.armatures.iter().all(Option::is_none));
-    assert!(app.world().resource::<Assets<Mesh>>().is_empty());
-    assert!(
-        app.world()
-            .resource::<Assets<DragonBonesMaterial>>()
-            .is_empty()
+    let remaining = pairs - removed;
+    assert_eq!(runtime.bound_armature_count(), remaining * 2);
+    assert_eq!(
+        runtime.factory.armatures.iter().flatten().count(),
+        remaining * 2
     );
-    println!("{pairs},{share},{meshes},{spawn},{setup},{despawn},{cleanup}");
+    assert_eq!(
+        app.world().resource::<Assets<Mesh>>().len(),
+        mesh_count(remaining, share)
+    );
+    assert_eq!(
+        app.world().resource::<Assets<DragonBonesMaterial>>().len(),
+        usize::from(remaining != 0)
+    );
+    println!("{pairs},{removed},{share},{meshes},{spawn},{setup},{despawn},{cleanup}");
 }
 
 fn main() {
-    println!("pairs,share,meshes,spawn_ns,first_update_ns,despawn_ns,cleanup_update_ns");
+    println!("pairs,removed,share,meshes,spawn_ns,first_update_ns,despawn_ns,cleanup_update_ns");
     for pairs in [100, 500, 1000, 2000, 4000] {
         for share in [false, true] {
-            measure(pairs, share);
+            if pairs == 1000 {
+                for removed in [1, 4, 16, 128] {
+                    measure(pairs, removed, share);
+                }
+            }
+            measure(pairs, pairs, share);
         }
     }
 }

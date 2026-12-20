@@ -1,6 +1,7 @@
 //! Offscreen throughput with real PNGs. Example invocation:
 //! cargo run --release -p dragonbones-bevy --example mesh_sharing -- Dragon --share --bands
 //! Use Dragon, Shoot or Rooster. Omit --bands for equal root depths.
+//! Add --move to translate the roots and --pause to hold the first pose.
 //! Set DUMP to save the final RGBA bytes for comparison across runs.
 #[path = "../tests/common/offscreen.rs"]
 mod offscreen;
@@ -26,6 +27,14 @@ use dragonbones_bevy::{DragonBonesRuntime, prelude::*};
 use dragonbones_core::model::TextureAtlasData;
 use dragonbones_core::parser::ObjectDataParser;
 use offscreen::{capture, fence};
+
+fn move_roots(mut roots: Query<&mut Transform, With<DragonBonesArmature>>, mut tick: Local<usize>) {
+    let dx = if *tick % 32 < 16 { 0.5 } else { -0.5 };
+    *tick += 1;
+    for mut root in &mut roots {
+        root.translation.x += dx;
+    }
+}
 
 fn main() {
     let choice = std::env::args().nth(1).unwrap_or("Dragon".to_owned());
@@ -55,6 +64,9 @@ fn main() {
     )
     .add_plugins(DragonBonesPlugin)
     .insert_resource(ClearColor(Color::BLACK));
+    if std::env::args().any(|arg| arg == "--move") {
+        app.add_systems(PreUpdate, move_roots);
+    }
     app.finish();
     app.sub_app_mut(RenderApp).add_systems(
         Render,
@@ -126,21 +138,34 @@ fn main() {
     let scale = (120. / w).min((stride - 4.) / h);
     let dx = (aabb["x"].as_f64().unwrap() as f32 + w / 2.) * scale;
     let dy = (aabb["y"].as_f64().unwrap() as f32 + h / 2.) * scale;
+    let mut roots = Vec::with_capacity(count);
     for i in 0..count {
         let x = 128. * ((i % 10) as f32 + 0.5) - 640. - dx;
         let y = stride * ((i / 10) as f32 + 0.5) - 360. + dy;
-        app.world_mut().spawn((
-            DragonBonesArmature {
-                skeleton: skeleton.clone(),
-                atlas: atlas.clone(),
-                armature_name: armature_name.clone(),
-                animation: Some(action.into()),
-            },
-            Transform::from_xyz(x, y, if separate { i as f32 } else { 0.0 })
-                .with_scale(Vec3::new(scale, -scale, 1.)),
-        ));
+        let root = app
+            .world_mut()
+            .spawn((
+                DragonBonesArmature {
+                    skeleton: skeleton.clone(),
+                    atlas: atlas.clone(),
+                    armature_name: armature_name.clone(),
+                    animation: Some(action.into()),
+                },
+                Transform::from_xyz(x, y, if separate { i as f32 } else { 0.0 })
+                    .with_scale(Vec3::new(scale, -scale, 1.)),
+            ))
+            .id();
+        roots.push(root);
     }
-    for _ in 0..48 {
+    app.update();
+    fence(&app);
+    if std::env::args().any(|arg| arg == "--pause") {
+        for &root in &roots {
+            app.world_mut()
+                .write_message(DragonBonesCommand::pause(root));
+        }
+    }
+    for _ in 1..48 {
         app.update();
         fence(&app);
     }
@@ -195,12 +220,7 @@ fn main() {
     if let Ok(p) = std::env::var("DUMP") {
         std::fs::write(p, &bytes).unwrap();
     }
-    let entities = app
-        .world_mut()
-        .query_filtered::<Entity, With<DragonBonesArmature>>()
-        .iter(app.world())
-        .collect::<Vec<_>>();
-    for entity in entities {
+    for entity in roots {
         app.world_mut().entity_mut(entity).despawn();
     }
     app.update();
