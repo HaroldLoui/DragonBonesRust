@@ -69,13 +69,17 @@ fn atlas_json(rotated: bool) -> Value {
 }
 
 /// Builds a headless app whose assets are the synthetic JSON above.
-fn app_with_synthetic_rig(rotated: bool) -> (App, Entity) {
+fn app_with_synthetic_rig(rotated: bool, share: bool) -> (App, Entity) {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
         .add_plugins(AssetPlugin::default())
         .init_asset::<Mesh>()
         .add_plugins(DragonBonesPlugin);
 
+    app.world_mut()
+        .get_non_send_mut::<dragonbones_bevy::DragonBonesRuntime>()
+        .unwrap()
+        .share_image_meshes = share;
     let skeleton_data = ObjectDataParser::default()
         .parse_dragon_bones_data(&skeleton_json(rotated), 1.0)
         .expect("synthetic skeleton parses");
@@ -153,42 +157,46 @@ fn uvs(mesh: &Mesh) -> Vec<[f32; 2]> {
 
 #[test]
 fn rotated_atlas_region_swaps_content_size_and_rotates_uvs() {
-    let (app, root) = app_with_synthetic_rig(true);
-    let mesh = slot_mesh(&app, root);
+    for share in [false, true] {
+        let (app, root) = app_with_synthetic_rig(true, share);
+        let mesh = slot_mesh(&app, root);
 
-    // Stored region 16 x 8 on a 32 x 32 page, displayed rotated: 8 wide x 16 high.
-    // The default DragonBones pivot is the region centre, so the quad is centred.
-    assert_eq!(
-        positions(&mesh),
-        vec![
-            [-4.0, -8.0, 0.0],
-            [4.0, -8.0, 0.0],
-            [4.0, 8.0, 0.0],
-            [-4.0, 8.0, 0.0],
-        ]
-    );
-    assert_eq!(
-        uvs(&mesh),
-        vec![[0.5, 0.0], [0.5, 0.25], [0.0, 0.25], [0.0, 0.0],]
-    );
+        // Stored region 16 x 8 on a 32 x 32 page, displayed rotated: 8 wide x 16 high.
+        // The default DragonBones pivot is the region centre, so the quad is centred.
+        assert_eq!(
+            positions(&mesh),
+            vec![
+                [-4.0, -8.0, 0.0],
+                [4.0, -8.0, 0.0],
+                [4.0, 8.0, 0.0],
+                [-4.0, 8.0, 0.0],
+            ]
+        );
+        assert_eq!(
+            uvs(&mesh),
+            vec![[0.5, 0.0], [0.5, 0.25], [0.0, 0.25], [0.0, 0.0],]
+        );
+    }
 }
 
 #[test]
 fn plain_atlas_region_keeps_region_size_and_linear_uvs() {
-    let (app, root) = app_with_synthetic_rig(false);
-    let mesh = slot_mesh(&app, root);
+    for share in [false, true] {
+        let (app, root) = app_with_synthetic_rig(false, share);
+        let mesh = slot_mesh(&app, root);
 
-    assert_eq!(
-        positions(&mesh),
-        vec![
-            [-8.0, -4.0, 0.0],
-            [8.0, -4.0, 0.0],
-            [8.0, 4.0, 0.0],
-            [-8.0, 4.0, 0.0],
-        ]
-    );
-    assert_eq!(
-        uvs(&mesh),
-        vec![[0.0, 0.0], [0.5, 0.0], [0.5, 0.25], [0.0, 0.25],]
-    );
+        assert_eq!(
+            positions(&mesh),
+            vec![
+                [-8.0, -4.0, 0.0],
+                [8.0, -4.0, 0.0],
+                [8.0, 4.0, 0.0],
+                [-8.0, 4.0, 0.0],
+            ]
+        );
+        assert_eq!(
+            uvs(&mesh),
+            vec![[0.0, 0.0], [0.5, 0.0], [0.5, 0.25], [0.0, 0.25],]
+        );
+    }
 }

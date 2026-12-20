@@ -336,6 +336,7 @@ impl TimelineInstance {
         )
     }
 
+    #[inline(always)]
     pub(crate) fn update_cursor_at(
         &mut self,
         passed_time: f64,

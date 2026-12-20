@@ -2,42 +2,19 @@
 //! with `cargo test -p dragonbones-bevy --test render_gpu -- --ignored`.
 #[path = "common/child_rig.rs"]
 mod child_rig;
+#[path = "common/offscreen.rs"]
+mod offscreen;
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::RenderTarget;
 use bevy::prelude::*;
 use bevy::render::RenderPlugin;
-use bevy::render::render_resource::{Extent3d, PollType, TextureDimension, TextureFormat};
-use bevy::render::renderer::RenderDevice;
-use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::window::ExitCondition;
 use bevy::winit::WinitPlugin;
 use dragonbones_bevy::{DragonBonesRuntime, prelude::*};
+use offscreen::capture;
 use serde_json::json;
-
-fn capture(app: &mut App, target: &Handle<Image>) -> Image {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    app.world_mut()
-        .spawn(Screenshot::image(target.clone()))
-        .observe(move |frame: On<ScreenshotCaptured>| {
-            sender.send(frame.image.clone()).unwrap();
-        });
-    for _ in 0..50 {
-        app.update();
-        app.world()
-            .resource::<RenderDevice>()
-            .wgpu_device()
-            .poll(PollType::Wait {
-                submission_index: None,
-                timeout: Some(std::time::Duration::from_secs(5)),
-            })
-            .unwrap();
-        if let Ok(frame) = receiver.try_recv() {
-            return frame;
-        }
-    }
-    panic!("GPU did not return the requested frame");
-}
 
 fn assert_pixel(image: &Image, x: u32, expected: [u8; 3]) {
     let color = image.get_color_at(x, 32).unwrap().to_srgba();
@@ -108,6 +85,36 @@ fn sorting_visibility_culling_and_mesh_switch_reach_the_render_target() {
         .get_mut(&request.atlas)
         .unwrap()
         .texture = white;
+    // Bevy installs its own meshes on startup. Snapshot them before spawning.
+    app.update();
+    let private = render_case(&mut app, &target, &request, false);
+    let shared = render_case(&mut app, &target, &request, true);
+    assert_eq!(private.len(), shared.len());
+    for (index, (a, b)) in private.iter().zip(&shared).enumerate() {
+        assert!(a == b, "different pixels in capture {index}");
+    }
+}
+
+fn render_case(
+    app: &mut App,
+    target: &Handle<Image>,
+    request: &DragonBonesArmature,
+    share: bool,
+) -> Vec<Vec<u8>> {
+    app.world_mut()
+        .get_non_send_mut::<DragonBonesRuntime>()
+        .unwrap()
+        .share_image_meshes = share;
+    app.world_mut()
+        .resource_mut::<DragonBonesSorting>()
+        .armature_z_step = 0.0;
+    let mesh_ids = |app: &App| {
+        app.world()
+            .resource::<Assets<Mesh>>()
+            .ids()
+            .collect::<std::collections::HashSet<_>>()
+    };
+    let baseline = mesh_ids(app);
     let mut roots = [(); 2].map(|_| app.world_mut().spawn(request.clone()).id());
     app.update();
     roots.sort_by_key(|&entity| {
@@ -137,6 +144,16 @@ fn sorting_visibility_culling_and_mesh_switch_reach_the_render_target() {
             .1
             .armature
     });
+    let slots = children.map(|id| {
+        app.world_mut()
+            .query::<(Entity, &DragonBonesSlot)>()
+            .iter(app.world())
+            .find(|(_, slot)| slot.armature == id)
+            .unwrap()
+            .0
+    });
+    let handles = slots.map(|entity| app.world().get::<Mesh2d>(entity).unwrap().0.id());
+    assert_eq!(handles[0] == handles[1], share);
     for (i, child) in children.iter().enumerate() {
         let mut runtime = app
             .world_mut()
@@ -157,27 +174,27 @@ fn sorting_visibility_culling_and_mesh_switch_reach_the_render_target() {
     let red = [255, 0, 0];
     let green = [0, 255, 0];
     let black = [0, 0, 0];
-    let red_slot = app
-        .world_mut()
-        .query::<(Entity, &DragonBonesSlot)>()
-        .iter(app.world())
-        .find(|(_, slot)| slot.armature == children[0])
-        .unwrap()
-        .0;
-    assert_pixel(&capture(&mut app, &target), 44, red);
+    let red_slot = slots[0];
+    let mut pixels = Vec::new();
+    let mut read = |app: &mut App| {
+        let frame = capture(app, target);
+        pixels.push(frame.data.clone().unwrap());
+        frame
+    };
+    assert_pixel(&read(app), 44, red);
     assert!(app.world().get::<ViewVisibility>(red_slot).unwrap().get());
     app.world_mut()
         .resource_mut::<DragonBonesSorting>()
         .armature_z_step = 2.0;
-    assert_pixel(&capture(&mut app, &target), 44, green);
+    assert_pixel(&read(app), 44, green);
     *app.world_mut().get_mut::<Visibility>(roots[1]).unwrap() = Visibility::Hidden;
-    assert_pixel(&capture(&mut app, &target), 44, red);
+    assert_pixel(&read(app), 44, red);
     app.world_mut()
         .get_mut::<Transform>(roots[0])
         .unwrap()
         .translation
         .x = 500.0;
-    assert_pixel(&capture(&mut app, &target), 44, black);
+    assert_pixel(&read(app), 44, black);
     assert!(!app.world().get::<ViewVisibility>(red_slot).unwrap().get());
     *app.world_mut().get_mut::<Visibility>(roots[1]).unwrap() = Visibility::Inherited;
     {
@@ -188,9 +205,17 @@ fn sorting_visibility_culling_and_mesh_switch_reach_the_render_target() {
         runtime.factory.armature_mut(children[1]).slots[0].set_display_index(1, false);
         runtime.factory.advance_one(children[1], 0.0);
     }
-    let frame = capture(&mut app, &target);
+    let frame = read(app);
     assert_pixel(&frame, 44, black);
     assert_pixel(&frame, 84, green);
+    let stable = read(app);
+    assert!(frame.data == stable.data, "unstable display switch");
+    let missing = app.world().get::<Mesh2d>(slots[1]).unwrap().0.id();
+    app.world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .remove(missing);
+    let repaired = read(app);
+    assert!(frame.data == repaired.data, "recovery changed pixels");
     // Move the influencing bone without changing the slot display or root.
     {
         let mut runtime = app
@@ -202,7 +227,7 @@ fn sorting_visibility_culling_and_mesh_switch_reach_the_render_target() {
         bone.invalid_update();
         runtime.factory.advance_one(children[1], 0.0);
     }
-    let frame = capture(&mut app, &target);
+    let frame = read(app);
     assert_pixel(&frame, 84, black);
     assert_pixel(&frame, 108, green);
     for root in roots {
@@ -217,4 +242,6 @@ fn sorting_visibility_culling_and_mesh_switch_reach_the_render_target() {
             .resource::<Assets<DragonBonesMaterial>>()
             .is_empty()
     );
+    assert_eq!(mesh_ids(app), baseline);
+    pixels
 }

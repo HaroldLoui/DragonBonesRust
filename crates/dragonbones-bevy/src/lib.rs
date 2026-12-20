@@ -22,6 +22,7 @@ mod asset;
 mod blend;
 mod events;
 mod hash;
+mod image_pool;
 mod material;
 mod math;
 mod player;

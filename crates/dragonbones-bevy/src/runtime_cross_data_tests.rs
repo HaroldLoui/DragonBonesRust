@@ -78,6 +78,12 @@ fn parse_skeleton(value: &Value) -> dragonbones_core::model::DragonBonesData {
 
 #[test]
 fn replace_skin_from_another_skeleton_uses_its_texture() {
+    for share in [false, true] {
+        check_cross_data_skin(share);
+    }
+}
+
+fn check_cross_data_skin(share: bool) {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
         .add_plugins(AssetPlugin::default())
@@ -85,6 +91,10 @@ fn replace_skin_from_another_skeleton_uses_its_texture() {
         .init_asset::<Image>()
         .add_plugins(DragonBonesPlugin);
 
+    app.world_mut()
+        .get_non_send_mut::<DragonBonesRuntime>()
+        .unwrap()
+        .share_image_meshes = share;
     let target_image = app
         .world_mut()
         .resource_mut::<Assets<Image>>()
@@ -104,7 +114,7 @@ fn replace_skin_from_another_skeleton_uses_its_texture() {
         .resource_mut::<Assets<AtlasAsset>>()
         .add(AtlasAsset {
             data: atlas("target_atlas", "base"),
-            texture: target_image,
+            texture: target_image.clone(),
         });
     let source_skeleton =
         app.world_mut()
@@ -206,10 +216,34 @@ fn replace_skin_from_another_skeleton_uses_its_texture() {
         "texture must come from the source atlas registration: {atlas_name:?}"
     );
 
-    let mut query = app.world_mut().query::<&DragonBonesSlotVisual>();
-    assert!(
-        query
-            .iter(app.world())
-            .any(|visual| visual.atlas_image == source_image)
-    );
+    let slot = app.world().get::<DragonBonesInstance>(root).unwrap().slots[0];
+    for (restore, expected) in [(false, source_image), (true, target_image)] {
+        if restore {
+            app.world_mut()
+                .write_message(DragonBonesCommand::replace_skin(root, "default"));
+            app.update();
+        }
+        for _ in 0..2 {
+            let visual = app.world().get::<DragonBonesSlotVisual>(slot).unwrap();
+            assert_eq!(visual.atlas_image, expected);
+            let material = app
+                .world()
+                .get::<bevy::sprite_render::MeshMaterial2d<crate::DragonBonesMaterial>>(slot)
+                .unwrap();
+            assert_eq!(
+                app.world()
+                    .resource::<Assets<crate::DragonBonesMaterial>>()
+                    .get(&material.0)
+                    .unwrap()
+                    .texture,
+                expected
+            );
+            app.world_mut().run_schedule(PostUpdate);
+        }
+    }
+    app.world_mut().entity_mut(root).despawn();
+    app.update();
+    let runtime = app.world().get_non_send::<DragonBonesRuntime>().unwrap();
+    assert!(runtime.data_refs.is_empty() && runtime.atlas_refs.is_empty());
+    assert!(app.world().resource::<Assets<Mesh>>().is_empty());
 }

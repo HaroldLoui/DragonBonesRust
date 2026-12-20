@@ -152,13 +152,39 @@ fn command_errors(app: &App) -> Vec<DragonBonesCommandError> {
         .collect()
 }
 
+fn wallnut_pair(share: bool) -> (App, Entity, Entity, Entity) {
+    let mut app = test_app();
+    app.world_mut()
+        .get_non_send_mut::<DragonBonesRuntime>()
+        .unwrap()
+        .share_image_meshes = share;
+    let root = spawn_wallnut(&mut app);
+    let request = app
+        .world()
+        .get::<DragonBonesArmature>(root)
+        .unwrap()
+        .clone();
+    let peer = app.world_mut().spawn(request).id();
+    app.update();
+    let (_, peer_slot) = body_front_slot(&app, peer);
+    let (_, slot_entity) = body_front_slot(&app, root);
+    assert_eq!(
+        app.world().get::<Mesh2d>(peer_slot).unwrap().0
+            == app.world().get::<Mesh2d>(slot_entity).unwrap().0,
+        share
+    );
+    (app, root, slot_entity, peer_slot)
+}
+
 #[test]
 fn replace_display_command_updates_texture_and_mesh_in_the_same_frame() {
-    let mut app = test_app();
-    let root = spawn_wallnut(&mut app);
-    app.update();
+    for share in [false, true] {
+        check_replace_display(share);
+    }
+}
 
-    let (_, slot_entity) = body_front_slot(&app, root);
+fn check_replace_display(share: bool) {
+    let (mut app, root, slot_entity, peer_slot) = wallnut_pair(share);
     assert_eq!(slot_texture_name(&app, root).as_deref(), Some("front0"));
     let before = mesh_uvs(&app, slot_entity);
 
@@ -180,21 +206,33 @@ fn replace_display_command_updates_texture_and_mesh_in_the_same_frame() {
         before,
         "the slot mesh must be rebuilt with the new UVs in the same frame"
     );
+    let after = mesh_uvs(&app, slot_entity);
+    app.world_mut().run_schedule(PostUpdate);
+    assert_eq!(mesh_uvs(&app, slot_entity), after);
+    assert_eq!(mesh_uvs(&app, peer_slot), before);
     assert!(command_errors(&app).is_empty());
 }
 
 #[test]
 fn clear_display_command_empties_the_slot() {
-    let mut app = test_app();
-    let root = spawn_wallnut(&mut app);
-    app.update();
+    for share in [false, true] {
+        check_clear_display(share);
+    }
+}
 
-    let (_, slot_entity) = body_front_slot(&app, root);
+fn check_clear_display(share: bool) {
+    let (mut app, root, slot_entity, peer_slot) = wallnut_pair(share);
+    let before = mesh_uvs(&app, peer_slot);
     app.world_mut()
         .write_message(DragonBonesCommand::clear_display(root, "body_front"));
     app.update();
 
     assert_eq!(slot_texture_name(&app, root), None);
+    assert_eq!(mesh_uvs(&app, peer_slot), before);
+    assert_ne!(
+        app.world().get::<Mesh2d>(peer_slot).unwrap().0,
+        app.world().get::<Mesh2d>(slot_entity).unwrap().0
+    );
     // The mesh is rebuilt to the empty placeholder (three zeroed vertices).
     assert!(
         mesh_uvs(&app, slot_entity)

@@ -491,3 +491,184 @@ fn replacing_slot_texture_data_rebuilds_the_mesh_in_the_same_frame() {
         "the adapter must notice display-frame content changes that keep the display index"
     );
 }
+
+#[test]
+fn shared_image_meshes_detach_for_tint_and_display_writes_and_release_on_last_owner() {
+    use bevy::mesh::VertexAttributeValues;
+    let mut app = test_app();
+    share_images(&mut app, true);
+    let (skeleton, atlas) = install_dragon_assets(&mut app);
+    let a = spawn_armature(&mut app, &skeleton, &atlas);
+    let b = spawn_armature(&mut app, &skeleton, &atlas);
+    app.update();
+    app.world_mut().resource_mut::<Time<Virtual>>().pause();
+    let (id, first) = instance(&app, a);
+    let (id_b, second) = instance(&app, b);
+    let green = |app: &App, entity| {
+        let mesh = app
+            .world()
+            .resource::<Assets<Mesh>>()
+            .get(mesh_id(app, entity))
+            .unwrap();
+        let Some(VertexAttributeValues::Float32x4(colors)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+        else {
+            panic!("image quad must have colors")
+        };
+        colors[0][1]
+    };
+    assert_eq!(first.len(), second.len());
+    for (&left, &right) in first.iter().zip(&second) {
+        assert_eq!(mesh_id(&app, left), mesh_id(&app, right));
+    }
+    let original = mesh_id(&app, second[0]);
+    let before = mesh_uvs(&app, second[1]);
+    let tint_id = app.world().get::<DragonBonesSlot>(first[0]).unwrap().slot;
+    let uv_id = app.world().get::<DragonBonesSlot>(first[1]).unwrap().slot;
+    {
+        let mut runtime = app
+            .world_mut()
+            .get_non_send_mut::<DragonBonesRuntime>()
+            .unwrap();
+        let arm = runtime.factory.armature_mut(id);
+        arm.animation.reset();
+        arm.slots[tint_id.index()].color_transform.green_multiplier = 0.25;
+        let slot = &mut arm.slots[uv_id.index()];
+        let frame = slot.display_frame.unwrap();
+        let mut texture = slot.display_frames[frame]
+            .texture_data
+            .as_deref()
+            .unwrap()
+            .clone();
+        texture.region.x += 4.0;
+        slot.color_transform.green_multiplier = 0.75;
+        slot.replace_texture_data(Some(texture), -1);
+        runtime.factory.advance_one(id, 0.0);
+    }
+    app.world_mut().run_schedule(PostUpdate);
+    let tinted = mesh_id(&app, first[0]);
+    assert_ne!(tinted, original);
+    assert_eq!(green(&app, first[0]), 0.25);
+    assert_eq!(green(&app, second[0]), 1.0);
+    assert_eq!(green(&app, first[1]), 0.75);
+    assert_eq!(green(&app, second[1]), 1.0);
+    assert_ne!(mesh_uvs(&app, first[1]), before);
+    assert_eq!(mesh_uvs(&app, second[1]), before);
+    assert_eq!(mesh_id(&app, first[2]), mesh_id(&app, second[2]));
+    app.world_mut().entity_mut(a).despawn();
+    app.update();
+    assert!(app.world().resource::<Assets<Mesh>>().get(tinted).is_none());
+    assert!(
+        app.world()
+            .resource::<Assets<Mesh>>()
+            .get(original)
+            .is_some()
+    );
+    // Last writer must also leave the lookup table before changing the mesh.
+    app.world_mut()
+        .get_non_send_mut::<DragonBonesRuntime>()
+        .unwrap()
+        .factory
+        .armature_mut(id_b)
+        .slots[tint_id.index()]
+    .color_transform
+    .green_multiplier = 0.5;
+    app.world_mut().run_schedule(PostUpdate);
+    assert_eq!(mesh_id(&app, second[0]), original);
+    let c = spawn_armature(&mut app, &skeleton, &atlas);
+    app.update();
+    let (_, third) = instance(&app, c);
+    assert_eq!(green(&app, second[0]), 0.5);
+    assert_eq!(green(&app, third[0]), 1.0);
+    assert_ne!(mesh_id(&app, second[0]), mesh_id(&app, third[0]));
+    for root in [b, c] {
+        app.world_mut().entity_mut(root).despawn();
+        app.update();
+    }
+    assert!(app.world().resource::<Assets<Mesh>>().is_empty());
+}
+
+fn share_images(app: &mut App, enabled: bool) {
+    app.world_mut()
+        .get_non_send_mut::<DragonBonesRuntime>()
+        .unwrap()
+        .share_image_meshes = enabled;
+}
+
+fn mesh_id(app: &App, slot: Entity) -> AssetId<Mesh> {
+    app.world().get::<Mesh2d>(slot).unwrap().0.id()
+}
+
+#[test]
+fn sharing_only_affects_new_builds_and_repairs_a_clean_slot_without_touching_foreign_assets() {
+    for skip_clean_armatures in [false, true] {
+        let mut app = test_app_with_sync_config(DragonBonesSyncConfig {
+            skip_clean_armatures,
+        });
+        let (skeleton, atlas) = install_dragon_assets(&mut app);
+        let private = spawn_armature(&mut app, &skeleton, &atlas);
+        app.update();
+        app.world_mut().resource_mut::<Time<Virtual>>().pause();
+        share_images(&mut app, true);
+        let a = spawn_armature(&mut app, &skeleton, &atlas);
+        let b = spawn_armature(&mut app, &skeleton, &atlas);
+        app.update();
+        share_images(&mut app, false);
+        let later = spawn_armature(&mut app, &skeleton, &atlas);
+        app.update();
+        let (_, left) = instance(&app, a);
+        let (_, right) = instance(&app, b);
+        let shared = mesh_id(&app, left[0]);
+        assert_eq!(shared, mesh_id(&app, right[0]));
+        let first = mesh_id(&app, instance(&app, private).1[0]);
+        let last = mesh_id(&app, instance(&app, later).1[0]);
+        assert_ne!(first, last);
+        assert_ne!(first, shared);
+        assert_ne!(last, shared);
+        let uv = mesh_uvs(&app, left[0]);
+        let foreign = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Mesh::from(Rectangle::default()));
+        app.world_mut().get_mut::<Mesh2d>(left[0]).unwrap().0 = foreign.clone();
+        app.world_mut().run_schedule(PostUpdate);
+        let repaired = mesh_id(&app, left[0]);
+        assert_ne!(repaired, foreign.id());
+        assert_ne!(repaired, shared);
+        assert_eq!(mesh_uvs(&app, left[0]), uv);
+        assert_eq!(mesh_id(&app, right[0]), shared);
+        // Remove an asset while two slots still refer to it. A new build may
+        // encounter the dead pool entry before either owner has synced.
+        let missing = mesh_id(&app, left[1]);
+        let uv = mesh_uvs(&app, right[1]);
+        app.world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .remove(missing)
+            .unwrap();
+        share_images(&mut app, true);
+        let c = spawn_armature(&mut app, &skeleton, &atlas);
+        app.update();
+        let fresh = mesh_id(&app, instance(&app, c).1[1]);
+        assert_ne!(fresh, missing);
+        assert_ne!(mesh_id(&app, left[1]), mesh_id(&app, right[1]));
+        for slot in [left[1], right[1]] {
+            assert_ne!(mesh_id(&app, slot), fresh);
+            assert_eq!(mesh_uvs(&app, slot), uv);
+        }
+        let d = spawn_armature(&mut app, &skeleton, &atlas);
+        app.update();
+        assert_eq!(mesh_id(&app, instance(&app, d).1[1]), fresh);
+        for root in [a, b, c, d, private, later] {
+            app.world_mut().entity_mut(root).despawn();
+        }
+        app.update();
+        let assets = app.world().resource::<Assets<Mesh>>();
+        assert_eq!(assets.len(), 1);
+        assert!(
+            assets
+                .get(&foreign)
+                .unwrap()
+                .attribute(Mesh::ATTRIBUTE_COLOR)
+                .is_none()
+        );
+    }
+}

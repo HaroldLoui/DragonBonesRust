@@ -13,6 +13,7 @@ use dragonbones_core::factory::BaseFactory;
 use crate::asset::{AtlasAsset, AtlasAssetLoader, SkeletonAsset, SkeletonAssetLoader};
 use crate::blend::DragonBonesBlend;
 use crate::events::{BevyArmatureProxy, DragonBonesEvent, DragonBonesEventQueue};
+use crate::image_pool::ImageMeshPool;
 use crate::material::{self, DragonBonesMaterial, DragonBonesMaterials, MaterialKey};
 use crate::math::matrix_to_affine3a;
 use crate::player::{DragonBonesCommand, apply_dragonbones_commands};
@@ -26,6 +27,10 @@ use crate::sync;
 #[derive(Default)]
 pub struct DragonBonesRuntime {
     pub factory: BaseFactory,
+    /// Share identical image quads on subsequent builds, including child armatures.
+    /// Defaults to false. Existing slots retain their ownership until a tint or
+    /// display write or despawn. Keep this off if game code edits mesh assets directly.
+    pub share_image_meshes: bool,
     /// Adapter bookkeeping for every built armature, used to release core and
     /// GPU state when the root entity is despawned.
     pub(crate) bindings: HashMap<ArmatureIdx, ArmatureBinding>,
@@ -39,8 +44,8 @@ pub struct DragonBonesRuntime {
 /// What the adapter owns on behalf of one armature instance.
 pub(crate) struct ArmatureBinding {
     pub(crate) root: Entity,
-    slots: Vec<Entity>,
-    meshes: Vec<Handle<Mesh>>,
+    /// Stable SlotIdx order, independent of the public draw-order list.
+    pub(crate) slots: Vec<(Entity, Handle<Mesh>)>,
     /// Every `(atlas image, blend mode)` material key this armature acquired,
     /// deduplicated. Cleanup releases exactly these keys, so the shared material
     /// cache's reference counts stay balanced even when slots change blend mode
@@ -389,6 +394,7 @@ impl Plugin for DragonBonesPlugin {
             .register_asset_loader(SkeletonAssetLoader)
             .register_asset_loader(AtlasAssetLoader)
             .init_resource::<DragonBonesMaterials>()
+            .init_resource::<ImageMeshPool>()
             .init_resource::<DragonBonesSyncConfig>()
             .init_resource::<DragonBonesSorting>()
             .insert_non_send(event_queue)
@@ -464,6 +470,7 @@ fn cleanup_armatures(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<DragonBonesMaterial>>,
     mut material_cache: ResMut<DragonBonesMaterials>,
+    mut image_pool: ResMut<ImageMeshPool>,
 ) {
     for entity in removed.read() {
         let Some(root_armature) = runtime
@@ -506,8 +513,8 @@ fn cleanup_armatures(
             let Some(binding) = runtime.bindings.remove(&armature_idx) else {
                 continue;
             };
-            for mesh in &binding.meshes {
-                meshes.remove(mesh.id());
+            for (_, mesh) in &binding.slots {
+                image_pool.release(mesh.id(), &mut meshes);
             }
             for key in &binding.materials {
                 material_cache.release(*key, &mut materials);
@@ -524,7 +531,7 @@ fn cleanup_armatures(
                 // Slots are Bevy children of the root, so they are already gone
                 // when the root was despawned; this only matters if a user
                 // removed the instance component while keeping the root alive.
-                for slot in binding.slots {
+                for (slot, _) in binding.slots {
                     if let Ok(mut slot_commands) = commands.get_entity(slot) {
                         slot_commands.despawn();
                     }
@@ -549,7 +556,7 @@ fn cleanup_armatures(
 /// Result of spawning one armature's slot entities.
 struct SpawnedSlots {
     slot_entities: Vec<Entity>,
-    mesh_handles: Vec<Handle<Mesh>>,
+    owned_slots: Vec<(Entity, Handle<Mesh>)>,
     material_keys: HashSet<MaterialKey>,
     dynamic_materials: Vec<Handle<DragonBonesMaterial>>,
 }
@@ -561,6 +568,7 @@ fn spawn_armature_slots(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<DragonBonesMaterial>,
     material_cache: &mut DragonBonesMaterials,
+    image_pool: &mut ImageMeshPool,
     runtime: &DragonBonesRuntime,
     parent: Entity,
     armature_idx: ArmatureIdx,
@@ -572,8 +580,12 @@ fn spawn_armature_slots(
         .get(armature_idx.index())
         .and_then(Option::as_ref)?;
     let armature_scale = armature.armature_data().scale;
+    // Preflight all fallible lookups before acquiring the first slot.
+    if atlas_pages.is_empty() {
+        return None;
+    }
     let mut slot_entities = Vec::with_capacity(armature.slots.len());
-    let mut mesh_handles = Vec::with_capacity(armature.slots.len());
+    let mut owned_slots = vec![(Entity::PLACEHOLDER, Handle::default()); armature.slots.len()];
     let mut dynamic_materials = Vec::new();
     // One shared material per (atlas page, blend mode) used by this armature;
     // the key set is what cleanup releases.
@@ -582,8 +594,8 @@ fn spawn_armature_slots(
         let page_index = slot
             .texture_atlas_ref()
             .map_or(0, |atlas| atlas.index)
-            .min(atlas_pages.len().saturating_sub(1));
-        let (atlas_image, atlas_size) = atlas_pages.get(page_index)?;
+            .min(atlas_pages.len() - 1);
+        let (atlas_image, atlas_size) = &atlas_pages[page_index];
         let blend = DragonBonesBlend::from_core(slot.blend_mode);
         let color_offset = crate::math::slot_color_offset(slot);
         let (material, offset_material) = if color_offset == Vec4::ZERO {
@@ -610,6 +622,7 @@ fn spawn_armature_slots(
         let (entity, mesh) = render::spawn_slot(
             commands,
             meshes,
+            runtime.share_image_meshes.then_some(&mut *image_pool),
             parent,
             armature_idx,
             armature,
@@ -623,12 +636,12 @@ fn spawn_armature_slots(
             offset_material,
         );
         slot_entities.push(entity);
-        mesh_handles.push(mesh);
+        owned_slots[slot.idx.index()] = (entity, mesh);
     }
     let material_keys = armature_materials.into_keys().collect();
     Some(SpawnedSlots {
         slot_entities,
-        mesh_handles,
+        owned_slots,
         material_keys,
         dynamic_materials,
     })
@@ -675,6 +688,7 @@ fn spawn_child_armatures(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<DragonBonesMaterial>,
     material_cache: &mut DragonBonesMaterials,
+    image_pool: &mut ImageMeshPool,
     parent_idx: ArmatureIdx,
     parent_slot_entities: &[Entity],
     atlas_pages: &[(Handle<Image>, UVec2)],
@@ -697,6 +711,13 @@ fn spawn_child_armatures(
         if runtime.bindings.contains_key(&child_idx) {
             continue;
         }
+        let Some((db_key, atlas_key)) = runtime
+            .bindings
+            .get(&parent_armature)
+            .map(|binding| (binding.dragon_bones_key.clone(), binding.atlas_key.clone()))
+        else {
+            continue;
+        };
         let child_root = commands
             .spawn((
                 Transform::default(),
@@ -713,19 +734,12 @@ fn spawn_child_armatures(
             meshes,
             materials,
             material_cache,
+            image_pool,
             runtime,
             child_root,
             child_idx,
             atlas_pages,
         ) else {
-            commands.entity(child_root).despawn();
-            continue;
-        };
-        let Some((db_key, atlas_key)) = runtime
-            .bindings
-            .get(&parent_armature)
-            .map(|binding| (binding.dragon_bones_key.clone(), binding.atlas_key.clone()))
-        else {
             commands.entity(child_root).despawn();
             continue;
         };
@@ -741,8 +755,7 @@ fn spawn_child_armatures(
             child_idx,
             ArmatureBinding {
                 root: child_root,
-                slots: spawned.slot_entities.clone(),
-                meshes: spawned.mesh_handles,
+                slots: spawned.owned_slots,
                 materials: spawned.material_keys,
                 dynamic_materials: spawned.dynamic_materials,
                 dragon_bones_key: db_key,
@@ -825,6 +838,7 @@ fn setup_armatures(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<DragonBonesMaterial>>,
     mut material_cache: ResMut<DragonBonesMaterials>,
+    mut image_pool: ResMut<ImageMeshPool>,
     event_queue: NonSend<DragonBonesEventQueue>,
     mut query: Query<(
         Entity,
@@ -979,17 +993,11 @@ fn setup_armatures(
             warn!("DragonBones: failed to attach armature clock: {error}");
         }
 
-        {
-            let Some(armature) = runtime
-                .factory
-                .armatures
-                .get_mut(armature_idx.index())
-                .and_then(Option::as_mut)
-            else {
-                continue;
-            };
-            armature.animation.play(request.animation.as_deref(), -1);
-        }
+        runtime
+            .factory
+            .armature_mut(armature_idx)
+            .animation
+            .play(request.animation.as_deref(), -1);
         // Build already ran advance(0), but the animation was just started;
         // force one update so the first rendered frame is posed.
         runtime.factory.advance_one(armature_idx, 0.0);
@@ -999,13 +1007,22 @@ fn setup_armatures(
             &mut meshes,
             &mut materials,
             &mut material_cache,
+            &mut image_pool,
             &runtime,
             root,
             armature_idx,
             &atlas_pages,
         ) else {
-            // `advance_one` above cannot drop the armature.
-            warn!("DragonBones: armature {armature_idx:?} disappeared after build");
+            runtime.factory.dispose_armature(armature_idx);
+            runtime.drop_unretained_registration(&db_key, &atlas_key);
+            let message = format!("failed to assemble slots for {armature_idx:?}");
+            set_state(
+                &mut commands,
+                root,
+                state,
+                DragonBonesArmaturePhase::Failed { message },
+                hash,
+            );
             continue;
         };
 
@@ -1014,8 +1031,7 @@ fn setup_armatures(
             armature_idx,
             ArmatureBinding {
                 root,
-                slots: spawned.slot_entities.clone(),
-                meshes: spawned.mesh_handles,
+                slots: spawned.owned_slots,
                 materials: spawned.material_keys,
                 dynamic_materials: spawned.dynamic_materials,
                 dragon_bones_key: db_key,
@@ -1045,6 +1061,7 @@ fn setup_armatures(
             &mut meshes,
             &mut materials,
             &mut material_cache,
+            &mut image_pool,
             armature_idx,
             &spawned.slot_entities,
             &atlas_pages,

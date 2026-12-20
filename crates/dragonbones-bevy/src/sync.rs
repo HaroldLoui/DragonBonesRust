@@ -81,8 +81,9 @@ pub(crate) fn sync_dragonbones(
         Without<DragonBonesSlot>,
     >,
     mut slots: Query<(
-        &ChildOf,
-        &DragonBonesSlot,
+        Entity,
+        Ref<ChildOf>,
+        Ref<DragonBonesSlot>,
         &mut GlobalTransform,
         &mut Visibility,
         &mut Mesh2d,
@@ -90,6 +91,7 @@ pub(crate) fn sync_dragonbones(
         &mut DragonBonesSlotVisual,
     )>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut image_pool: ResMut<crate::image_pool::ImageMeshPool>,
     mut materials: ResMut<Assets<DragonBonesMaterial>>,
     mut material_cache: ResMut<DragonBonesMaterials>,
 ) {
@@ -130,13 +132,16 @@ pub(crate) fn sync_dragonbones(
             let Some(&Some((affine, visible))) = resolved.get(parent) else {
                 return true;
             };
-            let Ok((owner, slot_ref, ..)) = slots.get(link.parent_slot) else {
+            let Ok((_, owner, slot_ref, ..)) = slots.get(link.parent_slot) else {
                 return false;
             };
             if slot_ref.armature != link.parent
-                || !bindings
-                    .get(&link.parent)
-                    .is_some_and(|b| b.root == owner.parent())
+                || !bindings.get(&link.parent).is_some_and(|b| {
+                    b.root == owner.parent()
+                        && b.slots
+                            .get(slot_ref.slot.index())
+                            .is_some_and(|(entity, _)| *entity == link.parent_slot)
+                })
             {
                 return false;
             }
@@ -159,7 +164,6 @@ pub(crate) fn sync_dragonbones(
     }
 
     // Child roots must be written even if no slot needs updating.
-    let mut any_dirty = false;
     for (entity, instance, mut global, mut visibility, child) in &mut roots {
         let idx = instance.armature;
         let Some(binding) = bindings.get_mut(&idx).filter(|b| b.root == entity) else {
@@ -205,20 +209,32 @@ pub(crate) fn sync_dragonbones(
             binding.last_visible = None;
         }
         dirty[idx.index()] = true;
-        any_dirty = true;
-    }
-    if !any_dirty {
-        return;
     }
 
-    for (owner, slot_ref, mut global, mut visibility, mut mesh_handle, mut material, mut visual) in
-        &mut slots
+    // An external handle replacement or asset removal can happen while the
+    // pose is clean. Check these without waking the other slots for writes.
+    let assets_changed = meshes.is_changed();
+    for (
+        entity,
+        owner,
+        slot_ref,
+        mut global,
+        mut visibility,
+        mut mesh_handle,
+        mut material,
+        mut visual,
+    ) in &mut slots
     {
         let idx = slot_ref.armature.index();
-        if dirty.get(idx) != Some(&true) {
+        let needs_sync =
+            dirty.get(idx) == Some(&true) || owner.is_changed() || slot_ref.is_changed();
+        if !needs_sync
+            && !mesh_handle.is_changed()
+            && (!assets_changed || meshes.contains(&mesh_handle.0))
+        {
             continue;
         }
-        let Some((root_affine, armature_visible)) = resolved[idx] else {
+        let Some(&Some((root_affine, armature_visible))) = resolved.get(idx) else {
             continue;
         };
         let Some(binding) = bindings
@@ -233,7 +249,17 @@ pub(crate) fn sync_dragonbones(
         let Some(slot) = armature.slots.get(slot_ref.slot.index()) else {
             continue;
         };
-        debug_assert_eq!(slot.idx, slot_ref.slot);
+        let Some((bound_entity, owned)) = binding.slots.get(slot_ref.slot.index()) else {
+            continue;
+        };
+        if *bound_entity != entity || slot.idx != slot_ref.slot {
+            continue;
+        }
+        let recover = *owned != mesh_handle.0 || !meshes.contains(owned);
+        // Bevy also reports our own sorting notifications as Mesh2d changes.
+        if !needs_sync && !recover {
+            continue;
+        }
         visibility.set_if_neq(if armature_visible && slot_visible(armature, slot) {
             Visibility::Inherited
         } else {
@@ -243,10 +269,16 @@ pub(crate) fn sync_dragonbones(
         // Resolve the new atlas before building geometry. Most dirty poses
         // only move a slot and can keep their current image handle.
         let mut atlas_page_changed = false;
-        if let Some((image, size)) = slot
-            .texture_atlas_ref()
-            .and_then(|atlas| binding.atlas_sets.get(&atlas.name)?.get(atlas.index))
-            && (visual.atlas_image != *image || visual.atlas_size != *size)
+        if let Some((image, size)) = slot.texture_atlas_ref().and_then(|atlas| {
+            // A single registered set is always the original atlas.
+            // Compare the key directly instead of hashing the handle string.
+            let pages = if binding.atlas_sets.len() == 1 && atlas.name == binding.atlas_key {
+                binding.atlas_sets.values().next()
+            } else {
+                binding.atlas_sets.get(&atlas.name)
+            }?;
+            pages.get(atlas.index)
+        }) && (visual.atlas_image != *image || visual.atlas_size != *size)
         {
             visual.atlas_image = image.clone();
             visual.atlas_size = *size;
@@ -266,25 +298,31 @@ pub(crate) fn sync_dragonbones(
             );
         }
 
-        // Per-slot tint lives in the mesh vertex color attribute, so every slot
-        // of an atlas page shares one material.
         let color = slot_color(slot);
         let visual_hash = slot_visual_hash(slot);
-        // Rebuild when the display frame changes *or* the frame content changed
-        // without an index change (e.g. `replace_texture_data` / `replace_skin`).
-        if atlas_page_changed
+        let rebuild = recover
+            || atlas_page_changed
             || visual.last_display_frame != slot.display_frame
-            || visual.content_hash != visual_hash
-        {
-            // `build_slot_visual` already bakes `color` into vertex colors.
+            || visual.content_hash != visual_hash;
+        let owned = &mut binding.slots[slot_ref.slot.index()].1;
+        // Only image quads can be pooled. Rebuilding a shared quad also
+        // handles tint-only writes without cloning and then discarding buffers.
+        let replace = recover
+            || ((rebuild || visual.color != color) && !image_pool.try_make_private(owned.id()));
+        if rebuild || replace {
             let (mesh, kind, weighted, unskinned) = build_slot_visual(
                 slot,
                 armature,
                 visual.atlas_size,
                 armature.armature_data().scale,
             );
-            if let Some(mut target) = meshes.get_mut(&mesh_handle.0) {
-                *target = mesh;
+            if replace {
+                let new = meshes.add(mesh);
+                let old = std::mem::replace(owned, new.clone());
+                *mesh_handle = Mesh2d(new);
+                image_pool.release(old.id(), &mut meshes);
+            } else {
+                *meshes.get_mut(&*owned).expect("validated slot mesh") = mesh;
             }
             visual.kind = kind;
             visual.last_display_frame = slot.display_frame;
@@ -293,7 +331,7 @@ pub(crate) fn sync_dragonbones(
             visual.weighted = weighted;
             visual.unskinned = unskinned;
         } else if visual.kind == SlotRenderKind::ArmatureSpace
-            && let Some(weighted) = visual.weighted.as_mut()
+            && let Some(weighted) = visual.weighted.as_ref()
             && let Some(mut mesh) = meshes.get_mut(&mesh_handle.0)
         {
             update_weighted_positions(weighted, armature, slot_deform(slot), &mut mesh);

@@ -60,12 +60,22 @@ fn atlas(name: &str, texture: &str) -> TextureAtlasData {
 
 #[test]
 fn slots_follow_their_own_atlas_page() {
+    for share in [false, true] {
+        check_slot_pages(share);
+    }
+}
+
+fn check_slot_pages(share: bool) {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
         .add_plugins(AssetPlugin::default())
         .init_asset::<Mesh>()
         .init_asset::<Image>()
         .add_plugins(DragonBonesPlugin);
+    app.world_mut()
+        .get_non_send_mut::<DragonBonesRuntime>()
+        .unwrap()
+        .share_image_meshes = share;
 
     let data = ObjectDataParser::default()
         .parse_dragon_bones_data(&skeleton(), 1.0)
@@ -119,6 +129,11 @@ fn slots_follow_their_own_atlas_page() {
         .get::<DragonBonesInstance>(root)
         .expect("instance");
     assert_eq!(instance.slots.len(), 2);
+    // Identical vertex data on different images still needs distinct pool entries.
+    assert_ne!(
+        app.world().get::<Mesh2d>(instance.slots[0]).unwrap().0,
+        app.world().get::<Mesh2d>(instance.slots[1]).unwrap().0
+    );
     let mut query = app
         .world_mut()
         .query::<(&DragonBonesSlot, &DragonBonesSlotVisual)>();
@@ -147,12 +162,22 @@ fn slots_follow_their_own_atlas_page() {
 
 #[test]
 fn replace_atlas_command_refreshes_the_page_and_slot_image() {
+    for share in [false, true] {
+        check_atlas_replacement(share);
+    }
+}
+
+fn check_atlas_replacement(share: bool) {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
         .add_plugins(AssetPlugin::default())
         .init_asset::<Mesh>()
         .init_asset::<Image>()
         .add_plugins(DragonBonesPlugin);
+    app.world_mut()
+        .get_non_send_mut::<DragonBonesRuntime>()
+        .unwrap()
+        .share_image_meshes = share;
 
     let data = ObjectDataParser::default()
         .parse_dragon_bones_data(&skeleton(), 1.0)
@@ -276,6 +301,14 @@ fn replace_atlas_command_refreshes_the_page_and_slot_image() {
         .unwrap();
     let assets = app.world().resource::<Assets<DragonBonesMaterial>>();
     assert_eq!(assets.get(&material.0).unwrap().texture, next);
+    app.world_mut().run_schedule(PostUpdate);
+    assert_eq!(
+        app.world()
+            .get::<DragonBonesSlotVisual>(slot)
+            .unwrap()
+            .atlas_image,
+        next
+    );
     app.world_mut().entity_mut(root).despawn();
     app.update();
     assert!(

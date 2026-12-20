@@ -118,10 +118,15 @@ fn missing_assets_keep_the_request_waiting_then_build_it() {
 #[test]
 fn failed_build_reports_failure_and_rolls_back_registrations() {
     let mut app = test_app();
+    app.world_mut()
+        .get_non_send_mut::<dragonbones_bevy::DragonBonesRuntime>()
+        .unwrap()
+        .share_image_meshes = true;
     let (skeleton, atlas) = install_dragon_assets(&mut app);
     let root = spawn_request(&mut app, skeleton, atlas, "NoSuchArmature");
     app.update();
 
+    assert!(app.world().resource::<Assets<Mesh>>().is_empty());
     let failed = state(&app, root).expect("state component");
     assert!(
         matches!(&failed.phase, DragonBonesArmaturePhase::Failed { message } if message.contains("NoSuchArmature")),

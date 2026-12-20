@@ -120,9 +120,8 @@ is the armature's world placement; each slot is spawned as a child with a
 - The adapter reads each slot by its stable `SlotIdx` and uses the current
   `draw_rank` for rendering. A display switch selects the new mesh's coordinate
   space before writing the slot's world transform.
-- Armature-level dirty check: a pose hash + root affine comparison skips the whole
-  per-slot pass for idle armatures (see below and
-  `cargo bench -p dragonbones-bevy`).
+- A pose hash and root affine comparison skip visual updates for idle armatures.
+  See [Armature-level dirty check](#armature-level-dirty-check).
 - Schedule-integration tests (`tests/schedule.rs`, with the real `TransformPlugin`)
   guard the direct `GlobalTransform` write against Bevy upgrades: the adapter must
   run after `TransformSystems::Propagate`, and later systems must see its values.
@@ -132,15 +131,43 @@ is the armature's world placement; each slot is spawned as a child with a
 `DragonBonesPlugin` records an `ArmatureBinding` (root entity, slot entities,
 mesh handles, atlas image, factory cache keys) for every built armature. A
 `RemovedComponents<DragonBonesInstance>` system in `DragonBonesSystems::Cleanup`
-runs before setup/advance and, for a despawned root:
+runs before setup and advance. When a root disappears, the system takes
+the following steps.
 
-1. removes the slot mesh assets from `Assets<Mesh>`;
-2. drops one reference from the shared atlas material cache (removing the
-   material with the last armature);
-3. decrements the factory's `data_map` / `atlas_map` reference counts and
-   removes the entries with the last armature;
-4. calls `BaseFactory::dispose_armature`, whose actual `on_clear` runs at the
-   start of the `advance_time` later in the same frame.
+1. Release each slot mesh and remove the asset when the last slot exits.
+2. Release each shared material key once per armature and remove the
+   asset when the last armature exits.
+3. Decrement the factory's `data_map` and `atlas_map` reference counts and
+   remove the entries with the last armature.
+4. Call `BaseFactory::dispose_armature`. Core runs `on_clear` at the
+   start of `advance_time` later in the same frame.
+
+## Optional image mesh sharing
+
+Sharing is off by default. Enable it after adding the plugin and before
+building the armatures that should share image quads.
+
+```rust
+use dragonbones_bevy::DragonBonesRuntime;
+
+app.world_mut()
+    .get_non_send_mut::<DragonBonesRuntime>()
+    .unwrap()
+    .share_image_meshes = true;
+```
+
+The choice applies to new roots and their children. Identical atlas image,
+local positions, UVs and linear vertex color allow slots to share one mesh.
+Transforms, visibility, sorting and material offsets remain independent.
+Compatible adjacent draws can batch. Separate depth ranges may still split
+those batches. Empty displays and all mesh displays stay private.
+
+A tint, global alpha or display write makes that slot private until teardown.
+Switching the flag off only affects future builds. To disable sharing for
+existing instances, turn it off and rebuild their roots. Keep it off if game
+code edits `Assets<Mesh>` directly, since those writes affect every slot
+that references the asset. If a slot handle is replaced or its asset is
+removed, the adapter rebuilds a private mesh from the current display.
 
 ## Materials, per-slot color and blend modes
 
@@ -158,7 +185,7 @@ ordinary slots.
   uniform;
 - the blend mode is forwarded through `#[bind_group_data(DragonBonesBlend)]`, so
   Bevy compiles one pipeline per blend mode and every slot sharing
-  `(image, blend)` shares one material asset, bind group and draw batch;
+  `(image, blend)` shares one material asset and bind group;
 - `specialize` replaces the color target's blend state:
   Normal `SrcAlpha/OneMinusSrcAlpha`, Add `SrcAlpha/One`, Multiply
   `Dst/OneMinusSrcAlpha`, Screen `One/OneMinusSrc` (all `BlendOperation::Add`,
@@ -190,8 +217,8 @@ new bitmap uses the same layout. A depth change also marks the slot's
 `Mesh2d` as changed so Bevy 0.20 refreshes its retained transparent sort key.
 
 The adapter resolves child roots each frame, reusing the link list and clearing
-only the arena indices touched last frame. When all armatures are clean, the
-slot pass ends early. Bone attachments still sync. Setting
+only the arena indices touched last frame. Clean slots still check for
+binding changes and missing meshes. Bone attachments still sync. Setting
 `skip_clean_armatures` to `false` skips hashing and forces a complete sync.
 Turning it back on starts with one complete sync.
 
@@ -267,8 +294,8 @@ this API.
 - A high-level animation state machine with transition priorities.
 - Shader-based blend modes (Overlay / Darken / Lighten / HardLight / …); they
   currently fall back to Normal.
-- Batching / armature-level dirty flags for *animated* armatures (the sync pass
-  still runs every frame while a pose changes).
+- Per-slot dirty flags within animated armatures. The sync pass still checks
+  every slot of a changing pose.
 
 ## Test coverage limits
 
@@ -276,10 +303,22 @@ The default suite covers the ECS, asset loaders, commands and lifecycle
 without a GPU. On a machine with a graphics adapter, run the optional
 offscreen test to verify pixel colors after sorting, visibility changes,
 culling and animated mesh updates. It also checks release of the armature
-tree and its materials. It exercises the normal blend mode.
+tree, meshes and materials. It compares pixels with sharing off and on,
+including a first-frame display switch and recovery from a removed mesh.
+It exercises the normal blend mode.
 
 ```text
 cargo test --locked -p dragonbones-bevy --test render_gpu -- --ignored
+```
+
+The release example reports visible slots, mesh count, transparent batches
+and frame times. Run it with and without `--share`. Add `--bands` for a
+separate root depth per character. The lifecycle bench reports spawn,
+initial update, despawn and cleanup separately.
+
+```text
+cargo run --release -p dragonbones-bevy --example mesh_sharing -- Dragon --share
+cargo bench -p dragonbones-bevy --bench lifecycle
 ```
 
 ## Demo

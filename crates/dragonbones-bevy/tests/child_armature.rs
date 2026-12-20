@@ -120,6 +120,10 @@ fn app_with_child_rig() -> (App, Entity) {
 }
 
 fn app_with_rig(data: Value, transform: Transform) -> (App, Entity) {
+    build_rig(data, transform, false, true)
+}
+
+fn build_rig(data: Value, transform: Transform, share: bool, skip: bool) -> (App, Entity) {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
         .add_plugins(AssetPlugin::default())
@@ -131,6 +135,13 @@ fn app_with_rig(data: Value, transform: Transform) -> (App, Entity) {
     app.init_resource::<Collected>();
     app.add_systems(Update, collect_events.after(DragonBonesSystems::Advance));
 
+    app.world_mut()
+        .get_non_send_mut::<DragonBonesRuntime>()
+        .unwrap()
+        .share_image_meshes = share;
+    app.world_mut()
+        .resource_mut::<DragonBonesSyncConfig>()
+        .skip_clean_armatures = skip;
     let request = child_rig::install(&mut app, &data);
     let root = app.world_mut().spawn((request, transform)).id();
     app.update();
@@ -533,6 +544,14 @@ fn descendant_chain(app: &mut App, mut parent: Entity) -> Vec<Entity> {
 
 #[test]
 fn display_switch_uses_the_new_coordinate_space_on_first_sync() {
+    for share in [false, true] {
+        for skip in [false, true] {
+            check_display_switch(share, skip);
+        }
+    }
+}
+
+fn check_display_switch(share: bool, skip: bool) {
     let mut rig = child_rig::chain(2);
     rig["armature"][1]["skin"][0]["slot"][0]["display"] = json!([
         {"type":"image", "name":"tex", "transform":{"x":13}},
@@ -542,18 +561,29 @@ fn display_switch_uses_the_new_coordinate_space_on_first_sync() {
          "slotPose":[1,0,0,1,0,0], "bonePose":[0,1,0,0,1,0,0]}
     ]);
     let transform = Transform::from_xyz(4.0, 5.0, 0.0).with_scale(Vec3::new(2.0, -2.0, 1.0));
-    let (mut app, _) = app_with_rig(rig, transform);
+    let (mut app, root) = build_rig(rig, transform, share, skip);
     let (child, _, id) = child_armature_root(&mut app);
     let entity = app.world().get::<DragonBonesInstance>(child).unwrap().slots[0];
     let slot = app.world().get::<DragonBonesSlot>(entity).unwrap().slot;
+    let request = app
+        .world()
+        .get::<DragonBonesArmature>(root)
+        .unwrap()
+        .clone();
+    let other = app.world_mut().spawn(request).id();
+    app.update();
+    let peer = descendant_chain(&mut app, other)[0];
+    let peer_slot = app.world().get::<DragonBonesInstance>(peer).unwrap().slots[0];
+    let mesh = |app: &App, entity| app.world().get::<Mesh2d>(entity).unwrap().0.id();
+    let original = mesh(&app, peer_slot);
+    assert_eq!(mesh(&app, entity) == original, share);
     let image_x = 4.0 + 2.0 * 13.0;
     assert_eq!(translation(&app, entity).x, image_x);
     for (display, kind, x) in [
-        (-1, SlotRenderKind::Empty, 4.0),
-        (0, SlotRenderKind::Local, image_x),
         (1, SlotRenderKind::ArmatureSpace, 4.0),
         (0, SlotRenderKind::Local, image_x),
         (-1, SlotRenderKind::Empty, 4.0),
+        (0, SlotRenderKind::Local, image_x),
         (1, SlotRenderKind::ArmatureSpace, 4.0),
         (-1, SlotRenderKind::Empty, 4.0),
     ] {
@@ -573,6 +603,16 @@ fn display_switch_uses_the_new_coordinate_space_on_first_sync() {
                     .unwrap()
                     .kind,
                 kind
+            );
+            assert_ne!(mesh(&app, entity), original);
+            assert_eq!(mesh(&app, peer_slot), original);
+            assert_eq!(
+                app.world()
+                    .resource::<Assets<Mesh>>()
+                    .get(original)
+                    .unwrap()
+                    .count_vertices(),
+                4
             );
             assert_eq!(translation(&app, entity).x, x);
             assert_eq!(
@@ -619,7 +659,13 @@ fn hidden_or_invalid_parent_slot_cannot_reuse_a_visible_child() {
 
 #[test]
 fn a_recycled_armature_index_gets_fresh_transforms_and_visibility() {
-    let (mut app, root) = app_with_child_rig();
+    for share in [false, true] {
+        check_recycled_armature(share);
+    }
+}
+
+fn check_recycled_armature(share: bool) {
+    let (mut app, root) = build_rig(child_rig::chain(2), Transform::default(), share, true);
     let request = app
         .world()
         .get::<DragonBonesArmature>(root)
@@ -652,4 +698,106 @@ fn a_recycled_armature_index_gets_fresh_transforms_and_visibility() {
     let (child, _, _) = child_armature_root(&mut app);
     assert_eq!(slot_visibility(&app, child), Visibility::Inherited);
     assert_eq!(translation(&app, child), Vec3::new(8.0, 3.0, 2.0));
+}
+
+#[test]
+fn shared_child_candidates_release_each_slot_once_even_when_the_instance_is_removed() {
+    let (mut app, parent) = build_rig(
+        dual_display_skeleton_json(),
+        Transform::default(),
+        true,
+        true,
+    );
+    let children = child_roots_by_name(&mut app);
+    let handle = |app: &App, name: &str| {
+        let slot = app
+            .world()
+            .get::<DragonBonesInstance>(children[name])
+            .unwrap()
+            .slots[0];
+        app.world().get::<Mesh2d>(slot).unwrap().0.id()
+    };
+    let shared = handle(&app, "ChildA");
+    assert_eq!(handle(&app, "ChildB"), shared);
+    app.world_mut().entity_mut(children["ChildB"]).despawn();
+    app.update();
+    assert!(app.world().resource::<Assets<Mesh>>().contains(shared));
+    app.world_mut()
+        .entity_mut(parent)
+        .remove::<(DragonBonesArmature, DragonBonesInstance)>();
+    app.update();
+    assert!(app.world().get_entity(parent).is_ok());
+    assert!(app.world().get_entity(children["ChildA"]).is_err());
+    assert!(app.world().resource::<Assets<Mesh>>().is_empty());
+    let runtime = app.world().get_non_send::<DragonBonesRuntime>().unwrap();
+    assert_eq!(runtime.bound_armature_count(), 0);
+    assert!(runtime.factory.armatures.iter().all(Option::is_none));
+}
+
+#[test]
+fn shared_quads_follow_slot_identity_when_draw_order_changes() {
+    let mut rig = child_rig::chain(2);
+    let arm = &mut rig["armature"][0];
+    arm["slot"] = json!([
+        {"name":"a","parent":"root","zIndex":1},
+        {"name":"b","parent":"root"},
+        {"name":"mesh","parent":"root","zIndex":2}
+    ]);
+    arm["skin"][0]["slot"] = json!([
+        {"name":"a","display":[{"type":"image","name":"tex"}]},
+        {"name":"b","display":[{"type":"image","name":"tex"}]},
+        {"name":"mesh","display":[{"type":"mesh","name":"tex",
+          "vertices":[-8,-8,8,-8,8,8,-8,8], "uvs":[0,0,1,0,1,1,0,1],
+          "triangles":[0,1,2,0,2,3]}]}
+    ]);
+    let (mut app, root) = build_rig(rig, Transform::default(), true, true);
+    let instance = app.world().get::<DragonBonesInstance>(root).unwrap();
+    let id = instance.armature;
+    let [b, a, geometry] = instance.slots[..] else {
+        panic!("expected three slots")
+    };
+    assert_eq!(
+        app.world().get::<DragonBonesSlot>(a).unwrap().slot.index(),
+        0
+    );
+    let mesh = |app: &App, e| app.world().get::<Mesh2d>(e).unwrap().0.id();
+    let shared = mesh(&app, b);
+    assert_eq!(mesh(&app, a), shared);
+    assert_ne!(mesh(&app, geometry), shared);
+    {
+        let mut runtime = app
+            .world_mut()
+            .get_non_send_mut::<DragonBonesRuntime>()
+            .unwrap();
+        let arm = runtime.factory.armature_mut(id);
+        arm.animation.reset();
+        arm.slots[0].z_index = -1.0;
+        arm.z_index_dirty = true;
+        arm.slots[0].color_transform.red_offset = 0.25;
+        arm.slots[0].blend_mode = dragonbones_core::core::enums::BlendMode::Add;
+        runtime.factory.advance_one(id, 0.);
+    }
+    app.world_mut().run_schedule(PostUpdate);
+    assert!(translation(&app, a).z < translation(&app, b).z);
+    assert_eq!(mesh(&app, a), shared);
+    assert_eq!(mesh(&app, b), shared);
+    app.world_mut()
+        .get_non_send_mut::<DragonBonesRuntime>()
+        .unwrap()
+        .factory
+        .armature_mut(id)
+        .slots[0]
+        .base
+        .global_alpha = 0.25;
+    app.world_mut().run_schedule(PostUpdate);
+    assert_ne!(mesh(&app, a), shared);
+    assert_eq!(mesh(&app, b), shared);
+    app.world_mut().entity_mut(root).despawn();
+    app.update();
+    assert!(app.world().resource::<Assets<Mesh>>().is_empty());
+    assert!(
+        app.world()
+            .resource::<Assets<dragonbones_bevy::DragonBonesMaterial>>()
+            .is_empty()
+    );
 }

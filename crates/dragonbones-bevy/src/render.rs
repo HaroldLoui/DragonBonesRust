@@ -3,12 +3,13 @@ use bevy::mesh::{Indices, Mesh, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
 use bevy::sprite_render::MeshMaterial2d;
 
-use dragonbones_core::armature::{Armature, ArmatureIdx, BoneIdx, Slot};
+use dragonbones_core::armature::{Armature, ArmatureIdx, BoneIdx, DisplayHandle, Slot};
 use dragonbones_core::core::enums::{BoneType, binary_offset};
 use dragonbones_core::geom::Matrix;
 use dragonbones_core::model::{GeometryData, TextureData};
 
 use crate::blend::DragonBonesBlend;
+use crate::image_pool::{ImageMeshPool, ImageQuad};
 use crate::material::DragonBonesMaterial;
 use crate::math::slot_color;
 use crate::runtime::DragonBonesSlot;
@@ -33,11 +34,7 @@ pub(crate) struct BoneWeight {
     pub y: f32,
 }
 
-/// CPU-side data needed to update a skinned mesh every frame.
-///
-/// `positions` is a per-slot scratch buffer: the skinning loop fills it every
-/// frame and the result is copied into the existing mesh attribute in place, so
-/// steady-state updates allocate nothing (see [`write_positions`]).
+/// Skinning inputs. Deformed positions are written directly to the mesh.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WeightedMeshData {
     pub vertices: Vec<Vec<BoneWeight>>,
@@ -45,7 +42,6 @@ pub(crate) struct WeightedMeshData {
     pub indices: Vec<u32>,
     /// `GeometryData.inheritDeform` (geometry inherits the slot's FFD timeline).
     pub inherit_deform: bool,
-    positions: Vec<[f32; 3]>,
 }
 
 /// CPU-side data for an unskinned mesh whose vertices may be moved by a
@@ -179,8 +175,7 @@ pub struct DragonBonesSlotVisual {
 /// texture by the vertex color when the mesh has `ATTRIBUTE_COLOR`. Vertex
 /// colors are linear-space, hence `Color::to_linear`.
 pub(crate) fn apply_vertex_color(mesh: &mut Mesh, color: Color) {
-    let linear = color.to_linear();
-    let value = [linear.red, linear.green, linear.blue, linear.alpha];
+    let value = color.to_linear().to_f32_array();
     let vertex_count = mesh.count_vertices();
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![value; vertex_count]);
 }
@@ -193,6 +188,7 @@ pub(crate) fn apply_vertex_color(mesh: &mut Mesh, color: Color) {
 pub(crate) fn spawn_slot(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
+    pool: Option<&mut ImageMeshPool>,
     root: Entity,
     armature_idx: ArmatureIdx,
     armature: &Armature,
@@ -205,9 +201,21 @@ pub(crate) fn spawn_slot(
     color_offset: Vec4,
     offset_material: Option<Handle<DragonBonesMaterial>>,
 ) -> (Entity, Handle<Mesh>) {
-    let (mesh, kind, weighted, unskinned) =
-        build_slot_visual(slot, armature, atlas_size, armature_scale);
-    let mesh_handle = meshes.add(mesh);
+    // Preserve the image branch explicitly. An unskinned mesh may have
+    // exactly the same layout and still receive deform writes later.
+    let (mesh_handle, kind, weighted, unskinned) = if let Some(pool) = pool
+        && slot.display == Some(DisplayHandle::Raw)
+        && slot.geometry_data.is_none()
+        && let Some(texture) = slot.texture_data.as_ref()
+    {
+        let quad = image_quad(slot, texture, atlas_size);
+        let handle = pool.acquire(meshes, atlas_image.id(), quad, slot_color(slot));
+        (handle, SlotRenderKind::Local, None, None)
+    } else {
+        let (mesh, kind, weighted, unskinned) =
+            build_slot_visual(slot, armature, atlas_size, armature_scale);
+        (meshes.add(mesh), kind, weighted, unskinned)
+    };
     let entity = commands
         .spawn((
             Mesh2d(mesh_handle.clone()),
@@ -299,7 +307,7 @@ fn build_slot_geometry(
 
     if let Some(texture) = slot.texture_data.as_ref() {
         return (
-            build_image_mesh(slot, texture, atlas_size),
+            image_quad(slot, texture, atlas_size).into_mesh(),
             SlotRenderKind::Local,
             None,
             None,
@@ -333,27 +341,26 @@ pub(crate) fn update_unskinned_positions(
 /// Recompute skinned vertex positions from the current bone matrices and the
 /// slot's FFD deform offsets.
 pub(crate) fn update_weighted_positions(
-    data: &mut WeightedMeshData,
+    data: &WeightedMeshData,
     armature: &Armature,
     deform: &[f64],
     mesh: &mut Mesh,
 ) {
-    let mut positions = std::mem::take(&mut data.positions);
-    weighted_positions_with(
-        data,
-        |bone_idx| {
-            armature
-                .bones
-                .get(bone_idx.index())
-                .map(|bone| bone.base.global_transform_matrix)
-        },
-        deform,
-        &mut positions,
-    );
-    data.positions = positions;
-    // Writing in place is safe here: this runs in PostUpdate before render
-    // extraction, and the mesh is created with MAIN_WORLD usage.
-    write_positions(mesh, &data.positions);
+    let matrix = |idx: BoneIdx| {
+        armature
+            .bones
+            .get(idx.index())
+            .map(|bone| bone.base.global_transform_matrix)
+    };
+    if let Some(VertexAttributeValues::Float32x3(positions)) =
+        mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+    {
+        weighted_positions_with(data, matrix, deform, positions);
+    } else {
+        let mut positions = Vec::new();
+        weighted_positions_with(data, matrix, deform, &mut positions);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    }
 }
 
 /// Weighted position math shared by the initial mesh build and the per-frame
@@ -404,19 +411,7 @@ fn build_weighted_mesh(data: &WeightedMeshData, armature: &Armature, deform: &[f
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::default(),
     );
-    let mut positions = Vec::with_capacity(data.vertices.len());
-    weighted_positions_with(
-        data,
-        |bone_idx| {
-            armature
-                .bones
-                .get(bone_idx.index())
-                .map(|bone| bone.base.global_transform_matrix)
-        },
-        deform,
-        &mut positions,
-    );
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    update_weighted_positions(data, armature, deform, &mut mesh);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, data.uvs.clone());
     mesh.insert_indices(Indices::U32(data.indices.clone()));
     mesh
@@ -439,7 +434,7 @@ fn empty_mesh() -> Mesh {
     mesh
 }
 
-fn build_image_mesh(slot: &Slot, texture: &TextureData, atlas_size: UVec2) -> Mesh {
+fn image_quad(slot: &Slot, texture: &TextureData, atlas_size: UVec2) -> ImageQuad {
     let frame = texture.frame;
     // Core's pivot already includes the trimmed frame offset. Local vertices are
     // the content rectangle, shifted so the pivot is the origin. A rotated atlas
@@ -454,22 +449,15 @@ fn build_image_mesh(slot: &Slot, texture: &TextureData, atlas_size: UVec2) -> Me
     let x1 = x0 + content_width;
     let y1 = y0 + content_height;
 
-    let positions = vec![[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0]];
+    let positions = [[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0]];
     // Local quad corners: top-left, top-right, bottom-right, bottom-left.
-    let uvs = vec![
+    let uvs = [
         atlas_uv(texture, atlas_size, 0.0, 0.0),
         atlas_uv(texture, atlas_size, 1.0, 0.0),
         atlas_uv(texture, atlas_size, 1.0, 1.0),
         atlas_uv(texture, atlas_size, 0.0, 1.0),
     ];
-    let mut mesh = Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::default(),
-    );
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
-    mesh.insert_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3]));
-    mesh
+    ImageQuad { positions, uvs }
 }
 
 fn build_unskinned_mesh(
@@ -646,7 +634,6 @@ fn decode_weighted_mesh(
         uvs,
         indices,
         inherit_deform: geometry.inherit_deform,
-        positions: Vec::new(),
     }
 }
 
@@ -848,6 +835,20 @@ mod tests {
         assert!(!weighted.vertices.is_empty());
         assert!(!weighted.indices.is_empty());
         assert!(mesh.count_vertices() > 0);
+
+        let expected = positions(&mesh);
+        let mut mesh = mesh;
+        let buffer = |mesh: &Mesh| match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
+            Some(VertexAttributeValues::Float32x3(values)) => values.as_ptr(),
+            _ => panic!("missing position buffer"),
+        };
+        let initial = buffer(&mesh);
+        update_weighted_positions(&weighted, armature, slot_deform(slot), &mut mesh);
+        assert_eq!(initial, buffer(&mesh));
+        assert_eq!(positions(&mesh), expected);
+        mesh.remove_attribute(Mesh::ATTRIBUTE_POSITION);
+        update_weighted_positions(&weighted, armature, slot_deform(slot), &mut mesh);
+        assert_eq!(positions(&mesh), expected);
     }
 
     fn synthetic_texture(rotated: bool) -> TextureData {
@@ -861,9 +862,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn image_pool_keys_use_final_positions_uvs_and_linear_color_bits() {
+        let mut pool = ImageMeshPool::default();
+        let mut meshes = Assets::default();
+        let mut slot = Slot::default();
+        let mut bind = |texture: &TextureData, pivot, color| {
+            slot.pivot_x = pivot;
+            let quad = image_quad(&slot, texture, UVec2::splat(32));
+            pool.acquire(&mut meshes, AssetId::default(), quad, color)
+        };
+        let mut texture = synthetic_texture(false);
+        texture.region.height = texture.region.width;
+        let original = bind(&texture, 0., Color::WHITE);
+        let duplicate = bind(&texture, 0., Color::linear_rgba(1., 1., 1., 1.));
+        assert_eq!(original, duplicate);
+        let tint = bind(&texture, 0., Color::linear_rgba(0.5, 1., 1., 1.));
+        let alpha = bind(&texture, 0., Color::linear_rgba(1., 1., 1., 0.5));
+        let shifted = bind(&texture, 1., Color::WHITE);
+        texture.rotated = true; // Square region: only the UVs change.
+        let rotated = bind(&texture, 0., Color::WHITE);
+        texture.rotated = false;
+        texture.frame = Some(dragonbones_core::geom::Rectangle::new(-2., -3., 24., 24.));
+        let trimmed = bind(&texture, 0., Color::WHITE);
+        assert_eq!(meshes.len(), 6);
+        for handle in [original, duplicate, tint, alpha, shifted, rotated, trimmed] {
+            pool.release(handle.id(), &mut meshes);
+        }
+        assert!(meshes.is_empty());
+    }
+
     fn image_mesh(texture: &TextureData) -> Mesh {
         let slot = Slot::default(); // pivot 0,0
-        build_image_mesh(&slot, texture, UVec2::new(32, 32))
+        image_quad(&slot, texture, UVec2::new(32, 32)).into_mesh()
     }
 
     fn positions(mesh: &Mesh) -> Vec<[f32; 3]> {
@@ -936,7 +967,6 @@ mod tests {
             uvs: Vec::new(),
             indices: Vec::new(),
             inherit_deform,
-            positions: Vec::new(),
         }
     }
 
