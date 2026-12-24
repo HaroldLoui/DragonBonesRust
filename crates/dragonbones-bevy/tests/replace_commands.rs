@@ -260,3 +260,67 @@ fn unknown_skin_is_reported_without_changing_the_armature() {
     );
     assert_eq!(slot_texture_name(&app, root).as_deref(), Some("front0"));
 }
+
+#[test]
+fn cached_paused_displays_and_atlas_swaps_refresh_without_a_time_step() {
+    use dragonbones_bevy::DragonBonesAnimationStatus;
+    let (mut app, root, slot, peer_slot) = wallnut_pair(true);
+    let mut roots = app
+        .world_mut()
+        .query_filtered::<Entity, With<DragonBonesArmature>>();
+    let peer = roots.iter(app.world()).find(|&e| e != root).unwrap();
+    for entity in [root, peer] {
+        app.world_mut()
+            .write_message(DragonBonesCommand::pause(entity));
+        app.world_mut()
+            .write_message(DragonBonesCommand::set_cache_frame_rate(entity, 24.));
+    }
+    app.update();
+    let frame = |app: &App, entity| {
+        app.world()
+            .get::<DragonBonesAnimationStatus>(entity)
+            .unwrap()
+            .cache_frame_index()
+            .expect("paused actor uses the cache")
+    };
+    let index = frame(&app, root);
+    let original = mesh_uvs(&app, slot);
+    let handle = app
+        .world()
+        .get::<DragonBonesArmature>(root)
+        .unwrap()
+        .atlas
+        .clone();
+    let mut atlases = app.world_mut().resource_mut::<Assets<AtlasAsset>>();
+    let mut page = atlases.get(&handle).unwrap().clone();
+    Arc::make_mut(page.data.textures.get_mut("front0").unwrap())
+        .region
+        .x += 1.;
+    let replacement = atlases.add(page);
+    app.world_mut()
+        .write_message(DragonBonesCommand::replace_atlas(root, 0, replacement));
+    app.update();
+    assert!(command_errors(&app).is_empty());
+    let changed = mesh_uvs(&app, slot);
+    assert_ne!(original, changed, "the atlas region changed");
+    assert_eq!(mesh_uvs(&app, peer_slot), changed);
+    app.world_mut()
+        .write_message(DragonBonesCommand::replace_display(
+            root,
+            "body_front",
+            "body_front3",
+        ));
+    app.update();
+    assert_eq!(slot_texture_name(&app, root).as_deref(), Some("front3"));
+    assert_ne!(mesh_uvs(&app, slot), changed);
+    app.world_mut()
+        .write_message(DragonBonesCommand::clear_display(root, "body_front"));
+    app.update();
+    assert!(slot_texture_name(&app, root).is_none());
+    assert_eq!(
+        app.world().get::<Visibility>(slot),
+        Some(&Visibility::Hidden)
+    );
+    assert_eq!(mesh_uvs(&app, peer_slot), changed);
+    assert_eq!(frame(&app, root), index);
+}

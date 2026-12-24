@@ -10,7 +10,7 @@
 
 use super::bone::Bone;
 use super::constraint::Constraint;
-use super::frame_cache::{FrameCache, LocalPoseCache};
+use super::frame_cache::{ActiveCache, FrameCache, LocalPoseCache};
 use super::i_armature_proxy::ArmatureProxy;
 use super::slot::{Slot, SlotUpdateCtx};
 use super::{ArmatureIdx, BoneIdx, ConstraintIdx, DisplayHandle, RuntimeCtx, SlotIdx};
@@ -510,7 +510,7 @@ impl Armature {
         if self.animation.take_cache_frame_invalidation() {
             self.cache_frame_index = -1;
         }
-        let prev_cache_frame_index = self.cache_frame_index;
+        let mut prev_cache_frame_index = self.cache_frame_index;
         // 局部量预取：解构后 `self` 不可用（`cache_frame_rate()` 读 `armature_data()`）
         let cache_frame_rate = self.cache_frame_rate();
         let armature_idx = self.idx;
@@ -576,7 +576,7 @@ impl Armature {
             }
             *cache_frame_index = -1;
         }
-        let fade_events = {
+        {
             let mut animation_context = AnimationUpdateCtx {
                 armature_idx,
                 armature_data,
@@ -586,7 +586,14 @@ impl Armature {
                 constraints,
                 actions,
                 cache_frame_index,
-                frame_cache: active_cache.as_deref(),
+                frame_cache: active_cache.as_deref_mut().map(|rows| {
+                    ActiveCache::new(
+                        rows,
+                        &mut local_poses.get_or_insert_with(Box::default).variants,
+                        *flip_x,
+                        *flip_y,
+                    )
+                }),
                 alpha_dirty,
                 slots_dirty,
                 z_order_dirty,
@@ -598,21 +605,17 @@ impl Armature {
                 parent_inherit_time_scale,
                 &mut animation_context,
                 world,
-            )
-        };
+            );
+            if animation_context
+                .frame_cache
+                .is_some_and(|cache| cache.switched)
+            {
+                // A full loop or a flip may need a different row at the same index.
+                prev_cache_frame_index = -1;
+            }
+        }
         if animation.take_cache_frame_invalidation() {
             *cache_frame_index = -1;
-        }
-        for (event, event_active) in fade_events {
-            let event_type = event.event_type();
-            if event_active && proxy.has_db_event_listener(event_type) {
-                let event_object = EventObject {
-                    event_type: event_type.to_owned(),
-                    armature: Some(armature_idx),
-                    ..EventObject::default()
-                };
-                world.buffer_event(event_object);
-            }
         }
         Self::process_child_animation_requests(animation, slots, draw_order, world);
 

@@ -4,9 +4,8 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 
-use crate::armature::{
-    AnimationFrameCache, ArmatureIdx, ArmatureProxy, Bone, Constraint, RuntimeCtx, Slot,
-};
+use crate::armature::frame_cache::ActiveCache;
+use crate::armature::{ArmatureIdx, ArmatureProxy, Bone, Constraint, RuntimeCtx, Slot};
 use crate::core::enums::AnimationFadeOutMode;
 use crate::event::EventObject;
 use crate::model::{AnimationConfig, AnimationData, ArmatureData, DragonBonesData};
@@ -28,7 +27,7 @@ pub(crate) struct AnimationUpdateCtx<'a> {
     pub constraints: &'a mut [Constraint],
     pub actions: &'a mut Vec<EventObject>,
     pub cache_frame_index: &'a mut i32,
-    pub frame_cache: Option<&'a AnimationFrameCache>,
+    pub frame_cache: Option<ActiveCache<'a>>,
     pub alpha_dirty: &'a mut bool,
     pub slots_dirty: &'a mut bool,
     pub z_order_dirty: &'a mut bool,
@@ -40,12 +39,13 @@ impl AnimationUpdateCtx<'_> {
     pub(crate) fn buffer_lifecycle_event(
         &mut self,
         runtime: &mut RuntimeCtx<'_>,
+        state: &AnimationState,
         event_type: &'static str,
     ) {
         let event = EventObject {
             event_type: event_type.to_owned(),
             armature: Some(self.armature_idx),
-            ..EventObject::default()
+            ..EventObject::from_state(state)
         };
         runtime.buffer_event(event);
     }
@@ -123,6 +123,7 @@ pub struct Animation {
     /// 复用 `advance_time*` 里的 play_order 快照，避免每帧一次 Vec 分配。
     state_ids_scratch: Vec<StateId>,
     last_state: Option<StateId>,
+    start_order: u64,
     animation_config: AnimationConfig,
     blend_states: BlendTable,
     /// 父骨架 `playConfig` 新状态创建后请求子骨架同名继承（`Animation.ts:443-452`）。
@@ -153,6 +154,7 @@ impl Default for Animation {
             play_order: Vec::new(),
             state_ids_scratch: Vec::new(),
             last_state: None,
+            start_order: 0,
             animation_config: AnimationConfig::default(),
             blend_states: BlendTable::default(),
             pending_child_animations: Vec::new(),
@@ -288,6 +290,11 @@ impl Animation {
     /// target frame directly; a paused state remains paused.
     pub fn seek(&mut self, animation_name: &str, layer: i32, time: f64) -> Option<StateId> {
         let id = self.get_state(animation_name, layer)?;
+        self.seek_state(id, time)
+    }
+
+    /// Seek an exact state even when a layer contains duplicate names.
+    pub fn seek_state(&mut self, id: StateId, time: f64) -> Option<StateId> {
         self.state_mut(id)?.seek_to(time);
         // Force the next advance to rebuild the armature's cached frame cursor;
         // otherwise the cache-frame early-out can keep the old pose.
@@ -303,10 +310,45 @@ impl Animation {
             .filter_map(|id| self.states.get(id).map(|state| (id, state)))
     }
 
+    /// The most recently started top-level state still present. Unlike the
+    /// layer-ordered state list this also gives a chronological fallback
+    /// after a more recent state has finished fading out.
+    #[must_use]
+    pub fn primary_state(&self) -> Option<StateId> {
+        if self.play_order.len() <= 1 {
+            return self.last_state;
+        }
+        self.states()
+            .filter(|(_, state)| state.parent.is_none())
+            .max_by_key(|(_, state)| state.started)
+            .map(|(id, _)| id)
+            .or(self.last_state)
+    }
+
+    /// Visit active states in playback order without allocating a list of IDs.
+    pub fn for_each_state_mut(&mut self, mut visit: impl FnMut(StateId, &mut AnimationState)) {
+        for &id in &self.play_order {
+            if let Some(state) = self.states.get_mut(id) {
+                visit(id, state);
+            }
+        }
+    }
+
+    /// Change every active state, resolving negative counts per clip.
+    pub fn set_play_times(&mut self, requested: i32) {
+        let mut changed = false;
+        self.for_each_state_mut(|_, state| changed |= state.set_play_times(requested));
+        if changed {
+            self.mark_animation_dirty();
+        }
+    }
+
     pub(crate) fn insert_state(
         &mut self,
-        state: AnimationState,
+        mut state: AnimationState,
     ) -> Result<StateId, StateArenaError> {
+        self.start_order = self.start_order.wrapping_add(1);
+        state.started = self.start_order;
         let id = self.states.insert(state)?;
         // Store the stable identity in the state after the arena assigned it.
         self.states
@@ -513,7 +555,7 @@ impl Animation {
         parent_inherit_time_scale: Option<f64>,
         context: &mut AnimationUpdateCtx<'_>,
         runtime: &mut RuntimeCtx<'_>,
-    ) -> Vec<(FadeEvent, bool)> {
+    ) {
         if passed_time < 0.0 {
             passed_time = -passed_time;
         }
@@ -536,7 +578,10 @@ impl Animation {
         ids.extend_from_slice(&self.play_order);
         let state_count = ids.len();
         let cache_frame_rate = if state_count == 1 {
-            context.frame_cache.map_or(0.0, |cache| cache.rate)
+            context
+                .frame_cache
+                .as_ref()
+                .map_or(0.0, |cache| cache.rows.rate)
         } else {
             // Animation.ts:250/262：多状态恒传 cacheFrameRate=0，且帧号归 -1。
             *context.cache_frame_index = -1;
@@ -544,13 +589,14 @@ impl Animation {
         };
         if self.animation_dirty
             && cache_frame_rate > 0.0
-            && let Some(cache) = context.frame_cache
+            && let Some(cache) = &context.frame_cache
         {
-            cache.bind(context.armature_data, context.bones, context.slots);
+            cache
+                .rows
+                .bind(context.armature_data, context.bones, context.slots);
             self.animation_dirty = false;
         }
         let mut remove = Vec::new();
-        let mut events = Vec::new();
         for id in ids.iter().copied() {
             let Some(state) = self.states.get(id) else {
                 continue;
@@ -565,19 +611,16 @@ impl Animation {
                 .parent
                 .and_then(|parent| self.states.get(parent))
                 .map_or(1.0, |parent| parent.weight_result);
-            let event_active = state.parent.is_none() && state.action_enabled;
             let started_fade_out = if let Some(state) = self.states.get_mut(id) {
                 let was_fading_out = state.fade_state == FadeState::FadeOut;
-                for event in state.advance_time_with_context(
+                state.advance_time_with_context(
                     passed_time,
                     parent_weight,
                     context,
                     runtime,
                     cache_frame_rate,
                     &mut self.blend_states,
-                ) {
-                    events.push((event, event_active));
-                }
+                );
                 !was_fading_out && state.fade_state == FadeState::FadeOut
             } else {
                 false
@@ -601,7 +644,6 @@ impl Animation {
             }
         }
         self.state_ids_scratch = ids;
-        events
     }
 
     /// Plays an animation using TS defaults and resume/replay behavior.
@@ -813,6 +855,7 @@ impl Animation {
             config.time_scale = 1.0 / animation_data.scale;
         }
 
+        config.play_times = animation_data.resolved_play_times(config.play_times);
         if animation_data.frame_count > 0 {
             if config.position < 0.0 {
                 config.position %= animation_data.duration;
@@ -827,11 +870,7 @@ impl Animation {
             {
                 config.duration = animation_data.duration - config.position;
             }
-            if config.play_times < 0 {
-                config.play_times = animation_data.play_times;
-            }
         } else {
-            config.play_times = 1;
             config.position = 0.0;
             if config.duration > 0.0 {
                 config.duration = 0.0;
@@ -1082,7 +1121,9 @@ impl Animation {
         }
     }
 
-    fn fade_out_state_and_children(
+    /// Fade out a single state and its dependent animation timelines.
+    /// An expired state id is ignored.
+    pub fn fade_out_state_and_children(
         &mut self,
         root: StateId,
         fade_out_time: f64,
@@ -1612,6 +1653,7 @@ mod tests {
         let mut z_order_dirty = false;
         let mut z_index_dirty = false;
         let mut proxy = NullArmatureProxy::new();
+        let mut variants = crate::armature::frame_cache::PoseVariants::default();
         let mut frame_cache = FrameCache::default();
         frame_cache.initialize(armature_data, 10.0);
         let mut animation_context = AnimationUpdateCtx {
@@ -1623,7 +1665,9 @@ mod tests {
             constraints: &mut constraints,
             actions: &mut actions,
             cache_frame_index: &mut cache_frame_index,
-            frame_cache: frame_cache.animation("walk"),
+            frame_cache: frame_cache
+                .animation_mut("walk")
+                .map(|rows| super::ActiveCache::new(rows, &mut variants, false, false)),
             alpha_dirty: &mut alpha_dirty,
             slots_dirty: &mut slots_dirty,
             z_order_dirty: &mut z_order_dirty,
@@ -2316,6 +2360,7 @@ mod tests {
                 Some(ArmatureIdx(0)),
                 None,
             );
+            let mut variants = crate::armature::frame_cache::PoseVariants::default();
             let mut frame_cache = FrameCache::default();
             frame_cache.initialize(host, 10.0);
             let mut context = AnimationUpdateCtx {
@@ -2327,7 +2372,9 @@ mod tests {
                 constraints: &mut constraints,
                 actions: &mut actions,
                 cache_frame_index: &mut cache_frame_index,
-                frame_cache: frame_cache.animation("walk"),
+                frame_cache: frame_cache
+                    .animation_mut("walk")
+                    .map(|rows| super::ActiveCache::new(rows, &mut variants, false, false)),
                 alpha_dirty: &mut alpha_dirty,
                 slots_dirty: &mut slots_dirty,
                 z_order_dirty: &mut z_order_dirty,

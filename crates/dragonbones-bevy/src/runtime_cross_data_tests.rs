@@ -63,10 +63,19 @@ fn atlas(name: &str, texture: &str) -> TextureAtlasData {
         "imagePath": format!("{name}.png"),
         "width": 32,
         "height": 32,
-        "SubTexture": [{ "name": texture, "x": 0, "y": 0, "width": 16, "height": 16 }]
+        "SubTexture": [
+            { "name": texture, "x": 0, "y": 0, "width": 16, "height": 16 },
+            { "name": if texture == "base" { "Target" } else { "Source" },
+                "x": 16, "y": 0, "width": 16, "height": 16 }
+        ]
     });
     let mut data = TextureAtlasData::default();
     assert!(ObjectDataParser::default().parse_texture_atlas_data(&raw, &mut data, 1.0));
+    if texture != "base" {
+        let mut base = data.get_texture(texture).unwrap().clone();
+        base.name = "base".into();
+        data.add_texture(base);
+    }
     data
 }
 
@@ -161,7 +170,7 @@ fn check_cross_data_skin(share: bool) {
                 "Source",
                 skin,
                 source_skeleton.clone(),
-                vec![source_atlas.clone()],
+                vec![source_atlas.clone(), source_atlas.clone()],
             ));
         app.update();
         let runtime = app.world().get_non_send::<DragonBonesRuntime>().unwrap();
@@ -170,7 +179,10 @@ fn check_cross_data_skin(share: bool) {
             expected
         );
         assert_eq!(runtime.data_refs.values().sum::<usize>(), 1 + expected);
-        assert_eq!(runtime.atlas_refs.values().sum::<usize>(), 1 + expected);
+        assert_eq!(
+            runtime.atlas_refs.values().map(|r| r.users).sum::<usize>(),
+            1 + expected
+        );
         assert_eq!(runtime.factory.data_map.len(), 1 + expected);
         assert_eq!(runtime.factory.atlas_map.len(), 1 + expected);
     }
@@ -216,12 +228,65 @@ fn check_cross_data_skin(share: bool) {
         "texture must come from the source atlas registration: {atlas_name:?}"
     );
 
-    let slot = app.world().get::<DragonBonesInstance>(root).unwrap().slots[0];
-    for (restore, expected) in [(false, source_image), (true, target_image)] {
+    let instance = app.world().get::<DragonBonesInstance>(root).unwrap();
+    let slot = instance.slots[0];
+    let target_only = instance.slots[2];
+    assert_eq!(
+        app.world().get::<Visibility>(target_only),
+        Some(&Visibility::Hidden),
+        "clearing a slot must also remove its visible display"
+    );
+    assert_eq!(
+        app.world()
+            .get::<DragonBonesSlotVisual>(slot)
+            .unwrap()
+            .atlas_image,
+        source_image
+    );
+
+    // A regular build of the source and the imported skin share the
+    // same registration, even if the import listed a page twice.
+    let source = app
+        .world_mut()
+        .spawn(DragonBonesArmature::new(
+            source_skeleton,
+            source_atlas,
+            "Source",
+        ))
+        .id();
+    app.update();
+    let replacement = app
+        .world_mut()
+        .resource_mut::<Assets<Image>>()
+        .add(Image::default());
+    let page = app
+        .world_mut()
+        .resource_mut::<Assets<AtlasAsset>>()
+        .add(AtlasAsset {
+            data: atlas("new_source", "alt_tex"),
+            texture: replacement.clone(),
+        });
+    app.world_mut()
+        .write_message(DragonBonesCommand::replace_atlas(source, 0, page));
+    app.update();
+    let images = app
+        .world()
+        .get::<crate::DragonBonesTextureStatus>(root)
+        .unwrap();
+    assert_eq!(images.pages().len(), 2);
+    assert_eq!(images.pages()[1].image, replacement.id());
+    assert!(images.is_ready());
+    app.world_mut().entity_mut(source).despawn();
+    app.update();
+    for (restore, expected) in [(false, replacement), (true, target_image)] {
         if restore {
             app.world_mut()
                 .write_message(DragonBonesCommand::replace_skin(root, "default"));
             app.update();
+            assert_eq!(
+                app.world().get::<Visibility>(target_only),
+                Some(&Visibility::Inherited)
+            );
         }
         for _ in 0..2 {
             let visual = app.world().get::<DragonBonesSlotVisual>(slot).unwrap();

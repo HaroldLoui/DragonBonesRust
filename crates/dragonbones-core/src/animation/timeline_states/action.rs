@@ -19,7 +19,15 @@ pub(crate) fn update_action_timeline(
     let previous_play_times = timeline.base.current_play_times;
     let previous_time = timeline.base.current_time;
     let mut previous_frame_index = timeline.base.frame_index;
-    if timeline.update_cursor(state, None) != Some(true) {
+    let Some(frame_changed) = timeline.update_cursor(state, None) else {
+        return;
+    };
+    // Reaching the final boundary need not move the action cursor. A clip
+    // with only one action frame still owes its loop and completion events.
+    if !frame_changed
+        && previous_play_times == timeline.base.current_play_times
+        && previous_state == timeline.base.play_state
+    {
         return;
     }
 
@@ -42,7 +50,7 @@ pub(crate) fn update_action_timeline(
                 context.sort_z_order(None, 0);
             }
             if event_active && context.proxy.has_db_event_listener(EventObject::START) {
-                context.buffer_lifecycle_event(runtime, EventObject::START);
+                context.buffer_lifecycle_event(runtime, state, EventObject::START);
             }
         } else {
             return;
@@ -117,8 +125,11 @@ pub(crate) fn update_action_timeline(
                         );
                     }
                     if loop_complete_event.is_some() && crossed_frame_index == 0 {
-                        context
-                            .buffer_lifecycle_event(runtime, loop_complete_event.take().unwrap());
+                        context.buffer_lifecycle_event(
+                            runtime,
+                            state,
+                            loop_complete_event.take().unwrap(),
+                        );
                     }
                     crossed_frame_index = if crossed_frame_index > 0 {
                         crossed_frame_index - 1
@@ -167,8 +178,11 @@ pub(crate) fn update_action_timeline(
                         );
                     }
                     if loop_complete_event.is_some() && crossed_frame_index == 0 {
-                        context
-                            .buffer_lifecycle_event(runtime, loop_complete_event.take().unwrap());
+                        context.buffer_lifecycle_event(
+                            runtime,
+                            state,
+                            loop_complete_event.take().unwrap(),
+                        );
                     }
                     if crossed_frame_index == frame_index {
                         break;
@@ -188,7 +202,11 @@ pub(crate) fn update_action_timeline(
                 }
             } else if state.position <= position {
                 if !is_reverse && loop_complete_event.is_some() {
-                    context.buffer_lifecycle_event(runtime, loop_complete_event.take().unwrap());
+                    context.buffer_lifecycle_event(
+                        runtime,
+                        state,
+                        loop_complete_event.take().unwrap(),
+                    );
                 }
                 cross_frame(timeline, actions, state, context, runtime, 0);
             }
@@ -196,10 +214,10 @@ pub(crate) fn update_action_timeline(
     }
 
     if let Some(event_type) = loop_complete_event {
-        context.buffer_lifecycle_event(runtime, event_type);
+        context.buffer_lifecycle_event(runtime, state, event_type);
     }
     if let Some(event_type) = complete_event.take() {
-        context.buffer_lifecycle_event(runtime, event_type);
+        context.buffer_lifecycle_event(runtime, state, event_type);
     }
 }
 
@@ -293,7 +311,7 @@ fn cross_frame(
         if action.action_type == ActionType::Play {
             let mut event = EventObject {
                 time: event_time,
-                ..EventObject::default()
+                ..EventObject::from_state(state)
             };
             EventObject::action_data_to_instance(
                 action,
@@ -314,7 +332,7 @@ fn cross_frame(
             {
                 let mut event = EventObject {
                     time: event_time,
-                    ..EventObject::default()
+                    ..EventObject::from_state(state)
                 };
                 EventObject::action_data_to_instance(
                     action,

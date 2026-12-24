@@ -508,3 +508,96 @@ fn a_slot_controlled_by_another_state_keeps_its_own_matrix() {
         arm.bones[0].global_transform_matrix.tx
     );
 }
+
+#[test]
+fn final_and_wrapping_passes_keep_distinct_rows_at_the_same_index() {
+    let mut cached = Actor::new(true);
+    let mut live = Actor::new(false);
+    let twice = AnimationConfig {
+        play_times: 2,
+        ..clip("curve")
+    };
+    let mut warm = None;
+    for _ in 0..4 {
+        cached.play(twice.clone());
+        live.play(twice.clone());
+        compare_tick(&mut cached, &mut live, 0.75);
+        let index = cached.arm().cache_frame_index;
+        assert_eq!(index, 18);
+        assert_eq!(cached.arm().bones[0].global_transform_matrix.tx, 5.0);
+        // A whole period changes only the pass. The playhead returns to
+        // the same quantized time but must hold the last key now.
+        compare_tick(&mut cached, &mut live, 1.0);
+        assert_eq!(cached.arm().cache_frame_index, index);
+        assert_eq!(cached.arm().bones[0].global_transform_matrix.tx, 10.0);
+        let size = cached.arm().frame_cache.frames.len();
+        assert_eq!(*warm.get_or_insert(size), size);
+    }
+}
+
+#[test]
+fn terminal_clip_can_replay_as_an_infinite_loop_and_back() {
+    let mut cached = Actor::new(true);
+    let mut live = Actor::new(false);
+    for plays in [1, 0, 1, 0] {
+        let config = AnimationConfig {
+            play_times: plays,
+            ..clip("curve")
+        };
+        cached.play(config.clone());
+        live.play(config);
+        for _ in 0..8 {
+            compare_tick(&mut cached, &mut live, 0.125);
+            assert!(cached.arm().cache_frame_index >= 0);
+        }
+    }
+}
+
+#[test]
+fn flips_and_last_pass_share_storage_only_with_the_same_pose_variant() {
+    let mut cached = Actor::new(true);
+    let mut live = Actor::new(false);
+    let mut size = None;
+    for _ in 0..3 {
+        for actor in [&mut cached, &mut live] {
+            actor.play(AnimationConfig {
+                play_times: 2,
+                ..clip("curve")
+            });
+        }
+        for _ in 0..15 {
+            compare_tick(&mut cached, &mut live, 0.125);
+            let frame = cached.arm().cache_frame_index;
+            assert!(frame >= 0);
+            for (x, y) in [(true, false), (true, true), (false, true), (false, false)] {
+                for actor in [&mut cached, &mut live] {
+                    actor.arm_mut().set_flip_x(x);
+                    actor.arm_mut().set_flip_y(y);
+                }
+                compare_tick(&mut cached, &mut live, 0.);
+                assert_eq!(cached.arm().cache_frame_index, frame);
+            }
+        }
+        let current = cached.arm().frame_cache.frames.len();
+        assert_eq!(*size.get_or_insert(current), current);
+    }
+}
+
+#[test]
+fn flipping_after_consecutive_cached_hits_restores_the_current_local_pose() {
+    let mut cached = Actor::new(true);
+    let mut live = Actor::new(false);
+    for _ in 0..2 {
+        for actor in [&mut cached, &mut live] {
+            actor.play(clip("curve"));
+        }
+        for _ in 0..6 {
+            compare_tick(&mut cached, &mut live, 0.125);
+        }
+    }
+    for actor in [&mut cached, &mut live] {
+        actor.arm_mut().set_flip_x(true);
+    }
+    compare_tick(&mut cached, &mut live, 0.);
+    compare_tick(&mut cached, &mut live, 0.125);
+}

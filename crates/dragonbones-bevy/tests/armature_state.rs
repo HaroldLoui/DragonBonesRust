@@ -194,3 +194,316 @@ fn changing_the_request_after_build_is_ignored() {
         "the existing armature is not rebuilt"
     );
 }
+
+// MinimalPlugins can retain messages across several app updates until
+// FixedUpdate runs. Drain each batch once, as a real MessageReader would.
+fn take_messages<M: Message>(app: &mut App) -> Vec<M> {
+    app.world_mut()
+        .resource_mut::<Messages<M>>()
+        .drain()
+        .collect()
+}
+
+#[test]
+fn invalid_initial_clip_fails_once_and_corrected_request_can_recover() {
+    use dragonbones_bevy::prelude::*;
+    let mut app = test_app();
+    let (skeleton, atlas) = install_dragon_assets(&mut app);
+    let root = spawn_request(&mut app, skeleton, atlas, "Dragon");
+    app.world_mut()
+        .get_mut::<DragonBonesArmature>(root)
+        .unwrap()
+        .animation = Some("typo".into());
+    app.world_mut()
+        .write_message(DragonBonesCommand::play_loop(root, "walk"));
+    app.update();
+    let failures = take_messages::<DragonBonesLoadFailedEvent>(&mut app);
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].entity, root);
+    assert_eq!(
+        failures[0].kind,
+        DragonBonesLoadErrorKind::AnimationNotFound
+    );
+    assert_eq!(
+        take_messages::<DragonBonesCommandError>(&mut app)[0].kind,
+        DragonBonesCommandErrorKind::BuildFailed
+    );
+    assert!(take_messages::<DragonBonesReadyEvent>(&mut app).is_empty());
+    let runtime = app
+        .world()
+        .get_non_send::<dragonbones_bevy::DragonBonesRuntime>()
+        .unwrap();
+    assert_eq!(runtime.bound_armature_count(), 0);
+    assert!(runtime.factory.armatures.iter().all(Option::is_none));
+    assert!(runtime.factory.data_map.is_empty() && runtime.factory.atlas_map.is_empty());
+    assert!(app.world().resource::<Assets<Mesh>>().is_empty());
+    assert!(
+        app.world()
+            .resource::<Assets<DragonBonesMaterial>>()
+            .is_empty()
+    );
+    app.update();
+    assert!(take_messages::<DragonBonesLoadFailedEvent>(&mut app).is_empty());
+    app.world_mut().entity_mut(root).insert(DragonBonesRetry);
+    app.update();
+    assert_eq!(
+        take_messages::<DragonBonesLoadFailedEvent>(&mut app).len(),
+        1
+    );
+    assert!(app.world().get::<DragonBonesRetry>(root).is_none());
+    app.world_mut()
+        .get_mut::<DragonBonesArmature>(root)
+        .unwrap()
+        .animation = Some("stand".into());
+    app.update();
+    let ready = take_messages::<DragonBonesReadyEvent>(&mut app);
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].entity, root);
+    assert_eq!(
+        app.world()
+            .get::<DragonBonesAnimationStatus>(root)
+            .unwrap()
+            .animation_name(),
+        Some("stand")
+    );
+    app.update();
+    assert!(take_messages::<DragonBonesReadyEvent>(&mut app).is_empty());
+}
+
+#[test]
+fn commands_distinguish_waiting_unrelated_and_despawned_entities() {
+    use DragonBonesCommandErrorKind as Kind;
+    use dragonbones_bevy::prelude::*;
+    let mut app = test_app();
+    let waiting = spawn_request(&mut app, Handle::default(), Handle::default(), "Dragon");
+    let other = app.world_mut().spawn_empty().id();
+    let gone = app.world_mut().spawn_empty().id();
+    app.world_mut().entity_mut(gone).despawn();
+    for entity in [waiting, other, gone] {
+        app.world_mut()
+            .write_message(DragonBonesCommand::play(entity, "walk"));
+    }
+    app.update();
+    let actual: Vec<_> = take_messages::<DragonBonesCommandError>(&mut app)
+        .iter()
+        .map(|e| (e.armature, e.kind))
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            (waiting, Kind::NotReady),
+            (other, Kind::NotArmature),
+            (gone, Kind::EntityNotFound)
+        ]
+    );
+    app.world_mut().entity_mut(waiting).despawn();
+    app.update();
+    assert!(take_messages::<DragonBonesReadyEvent>(&mut app).is_empty());
+    assert!(take_messages::<DragonBonesCommandError>(&mut app).is_empty());
+}
+
+/// A private directory for each real asset-server test. Missing files and
+/// retries must not depend on the host project or on test execution order.
+struct TempAssets(PathBuf);
+
+impl TempAssets {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "db-bevy-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn app(&self) -> App {
+        use bevy::image::{CompressedImageFormats, ImageLoader};
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(AssetPlugin {
+                file_path: self.0.to_string_lossy().into_owned(),
+                ..default()
+            })
+            .init_asset::<Image>()
+            .register_asset_loader(ImageLoader::new(CompressedImageFormats::empty()))
+            .add_plugins(DragonBonesPlugin);
+        app
+    }
+}
+
+impl Drop for TempAssets {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn update_until(app: &mut App, done: impl Fn(&App) -> bool) {
+    let start = std::time::Instant::now();
+    loop {
+        app.update();
+        if done(app) {
+            return;
+        }
+        assert!(start.elapsed().as_secs() < 10, "asset state did not change");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn real_skeleton_errors_are_terminal_until_the_handle_recovers() {
+    use dragonbones_bevy::prelude::*;
+    for broken in [false, true] {
+        let files = TempAssets::new("skeleton");
+        let path = files.0.join("test_ske.json");
+        if broken {
+            std::fs::write(&path, "{").unwrap();
+        }
+        let mut app = files.app();
+        let (_, atlas) = install_dragon_assets(&mut app);
+        let skeleton = app.world().resource::<AssetServer>().load("test_ske.json");
+        let root = spawn_request(&mut app, skeleton, atlas, "Dragon");
+        update_until(&mut app, |app| {
+            !app.world()
+                .resource::<Messages<DragonBonesLoadFailedEvent>>()
+                .is_empty()
+        });
+        let error = take_messages::<DragonBonesLoadFailedEvent>(&mut app)
+            .pop()
+            .unwrap();
+        assert_eq!(error.kind, DragonBonesLoadErrorKind::Skeleton);
+        assert!(matches!(
+            state(&app, root).unwrap().phase,
+            DragonBonesArmaturePhase::Failed { .. }
+        ));
+        app.update();
+        assert!(take_messages::<DragonBonesLoadFailedEvent>(&mut app).is_empty());
+        // A new attempt must leave the old failure state, including if
+        // the path is still broken when the retry completes.
+        app.world_mut().entity_mut(root).insert(DragonBonesRetry);
+        app.update();
+        assert_eq!(
+            state(&app, root).unwrap().phase,
+            DragonBonesArmaturePhase::WaitingForAssets
+        );
+        assert!(take_messages::<DragonBonesLoadFailedEvent>(&mut app).is_empty());
+        update_until(&mut app, |app| {
+            matches!(
+                state(app, root).unwrap().phase,
+                DragonBonesArmaturePhase::Failed { .. }
+            )
+        });
+        assert_eq!(
+            take_messages::<DragonBonesLoadFailedEvent>(&mut app).len(),
+            1
+        );
+        std::fs::copy(assets_dir().join("Dragon/Dragon_ske.json"), &path).unwrap();
+        app.world_mut().entity_mut(root).insert(DragonBonesRetry);
+        update_until(&mut app, |app| {
+            !app.world()
+                .resource::<Messages<DragonBonesReadyEvent>>()
+                .is_empty()
+        });
+        assert_eq!(
+            take_messages::<DragonBonesReadyEvent>(&mut app)[0].entity,
+            root
+        );
+        assert!(app.world().get::<DragonBonesInstance>(root).is_some());
+    }
+}
+
+#[test]
+fn extra_atlas_and_png_failures_report_the_exact_page_and_retry_independently() {
+    use dragonbones_bevy::prelude::*;
+    let files = TempAssets::new("page");
+    let mut app = files.app();
+    let (skeleton, atlas) = install_dragon_assets(&mut app);
+    let extra = app.world().resource::<AssetServer>().load("extra_tex.json");
+    let root = spawn_request(&mut app, skeleton, atlas, "Dragon");
+    app.world_mut()
+        .entity_mut(root)
+        .insert(DragonBonesExtraAtlases(vec![extra]));
+    update_until(&mut app, |app| {
+        !app.world()
+            .resource::<Messages<DragonBonesLoadFailedEvent>>()
+            .is_empty()
+    });
+    assert_eq!(
+        take_messages::<DragonBonesLoadFailedEvent>(&mut app)[0].kind,
+        DragonBonesLoadErrorKind::Atlas { page: 1 }
+    );
+    assert!(app.world().get::<DragonBonesInstance>(root).is_none());
+
+    std::fs::write(
+        files.0.join("extra_tex.json"),
+        r#"{"name":"Extra","imagePath":"missing.png","width":64,"height":64,"SubTexture":[]}"#,
+    )
+    .unwrap();
+    app.world_mut().entity_mut(root).insert(DragonBonesRetry);
+    update_until(&mut app, |app| {
+        app.world()
+            .resource::<Messages<DragonBonesLoadFailedEvent>>()
+            .iter_current_update_messages()
+            .any(|v| matches!(v.kind, DragonBonesLoadErrorKind::Texture { page: 1, .. }))
+    });
+    let failed = take_messages::<DragonBonesLoadFailedEvent>(&mut app);
+    assert_eq!(
+        failed
+            .iter()
+            .filter(|e| matches!(e.kind, DragonBonesLoadErrorKind::Texture { page: 1, .. }))
+            .count(),
+        1
+    );
+    take_messages::<DragonBonesReadyEvent>(&mut app);
+    let status = app.world().get::<DragonBonesTextureStatus>(root).unwrap();
+    assert_eq!(status.pages().len(), 2);
+    assert!(matches!(
+        status.pages()[1].state,
+        DragonBonesTextureState::Failed { .. }
+    ));
+    assert_eq!(
+        state(&app, root).unwrap().phase,
+        DragonBonesArmaturePhase::Ready
+    );
+    let id = app
+        .world()
+        .get::<DragonBonesInstance>(root)
+        .unwrap()
+        .armature;
+    app.world_mut()
+        .write_message(DragonBonesCommand::play_loop(root, "walk"));
+    app.update();
+    assert_eq!(
+        app.world()
+            .get::<DragonBonesAnimationStatus>(root)
+            .unwrap()
+            .animation_name(),
+        Some("walk")
+    );
+    assert!(take_messages::<DragonBonesLoadFailedEvent>(&mut app).is_empty());
+    std::fs::copy(
+        assets_dir().join("Dragon/Dragon_tex.png"),
+        files.0.join("missing.png"),
+    )
+    .unwrap();
+    app.world_mut().entity_mut(root).insert(DragonBonesRetry);
+    update_until(&mut app, |app| {
+        app.world()
+            .get::<DragonBonesTextureStatus>(root)
+            .unwrap()
+            .pages()[1]
+            .state
+            == DragonBonesTextureState::Ready
+    });
+    assert_eq!(
+        app.world()
+            .get::<DragonBonesInstance>(root)
+            .unwrap()
+            .armature,
+        id
+    );
+    assert!(take_messages::<DragonBonesReadyEvent>(&mut app).is_empty());
+}

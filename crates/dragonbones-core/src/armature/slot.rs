@@ -939,12 +939,14 @@ impl Slot {
             .as_ref()
             .or(display_data.as_ref())
             .map(|d| d.transform);
-        if self.origin != origin
+        let content_changed = self.origin != origin
             || self.display_frame != prev_display_frame
             || self.geometry_data != prev_geometry_data
-            || self.texture_data != prev_texture_data
-        {
-            self.content_revision = self.content_revision.wrapping_add(1); // Rust 侧簿记（D-6.14）
+            || self.texture_data != prev_texture_data;
+        // A dirty image can also change only its pivot or atlas scale.
+        // Re-evaluate these without making unchanged quads private.
+        if content_changed || (self.geometry_data.is_none() && self.texture_data.is_some()) {
+            let old_pivot = (self.pivot_x, self.pivot_y);
             // ---- pivot（:409-457）----
             // TS `this._geometryData === null && this._textureData !== null`（:410）
             if self.geometry_data.is_none()
@@ -1040,6 +1042,11 @@ impl Slot {
                 self.pivot_y = 0.0; // :456
             }
 
+            if content_changed || old_pivot != (self.pivot_x, self.pivot_y) {
+                self.content_revision = self.content_revision.wrapping_add(1);
+            } else {
+                return;
+            }
             self.origin = origin; // :459-468 raw display takes precedence.
 
             // TODO remove slot offset.（TS:470 原注释保留）

@@ -344,6 +344,11 @@ impl TimelineInstance {
         animation_playhead_state: u8,
         action_time: Option<ActionTimelineTime>,
     ) -> Option<bool> {
+        // An action can start during advance_one(0) at its initial time.
+        // Install its cursor now, otherwise the first nonzero tick will
+        // cross and dispatch the same frame a second time.
+        let starting_action = self.timeline_type == TimelineType::Action
+            && self.base.play_state == super::timeline_state::TimelinePlayState::Start;
         let changed = self.base.set_current_time(TimelineTimeInput {
             passed_time,
             action_time,
@@ -351,7 +356,10 @@ impl TimelineInstance {
             animation_playhead_state,
             animation_duration: self.animation_duration,
         });
-        if !changed {
+        if !changed
+            && !(starting_action
+                && self.base.play_state != super::timeline_state::TimelinePlayState::Start)
+        {
             return Some(false);
         }
 

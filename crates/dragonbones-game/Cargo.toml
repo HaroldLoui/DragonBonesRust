@@ -1,0 +1,11 @@
+[package]
+name = "dragonbones-game"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Signal Yard, a small playable DragonBones API example"
+
+[dependencies]
+bevy = { version = "0.20", default-features = false, features = ["2d", "png", "default_font"] }
+dragonbones-bevy = { path = "../dragonbones-bevy" }

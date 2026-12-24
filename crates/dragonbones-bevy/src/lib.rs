@@ -13,46 +13,132 @@
 //! Multiply, Screen); modes that need render-target reads (Overlay, …) fall back
 //! to Normal for now.
 //!
-//! The public surface is intentionally small:
-//! - [`DragonBonesPlugin`] registers assets, runtime and systems.
-//! - [`DragonBonesArmature`] is spawned on an entity to request an armature.
-//! - [`DragonBonesSlot`] is added to spawned slot entities by the adapter.
+//! # Starting a character
+//!
+//! ```no_run
+//! use bevy::prelude::*;
+//! use dragonbones_bevy::prelude::*;
+//!
+//! fn main() {
+//!     App::new()
+//!         .add_plugins((DefaultPlugins, DragonBonesPlugin))
+//!         .add_systems(Startup, setup)
+//!         .add_systems(Update, on_ready
+//!             .after(DragonBonesSystems::Setup)
+//!             .before(DragonBonesSystems::Advance))
+//!         .add_systems(Update, observe.after(DragonBonesSystems::Advance))
+//!         .run();
+//! }
+//!
+//! fn setup(mut commands: Commands, assets: Res<AssetServer>) {
+//!     commands.spawn(Camera2d);
+//!     commands.spawn((
+//!         DragonBonesArmature::new(
+//!             assets.load("Dragon/Dragon_ske.json"),
+//!             assets.load("Dragon/Dragon_tex.json"),
+//!             "Dragon",
+//!         ).with_animation("stand"),
+//!         Transform::from_scale(Vec3::new(1., -1., 1.)),
+//!     ));
+//! }
+//!
+//! fn on_ready(
+//!     mut ready: MessageReader<DragonBonesReadyEvent>,
+//!     mut commands: MessageWriter<DragonBonesCommand>,
+//! ) {
+//!     for rig in ready.read() {
+//!         commands.write(DragonBonesCommand::play_loop(rig.entity, "walk"));
+//!     }
+//! }
+//!
+//! fn observe(
+//!     mut events: MessageReader<DragonBonesEvent>,
+//!     actors: Query<&DragonBonesAnimationStatus>,
+//! ) {
+//!     for event in events.read() {
+//!         if let Ok(status) = actors.get(event.entity)
+//!             && let Some(state) = event.state_id.and_then(|id| status.state(id))
+//!         {
+//!             info!("{:?} {} at {:.0}%", event.root_entity, state.animation, state.progress() * 100.);
+//!         }
+//!     }
+//! }
+//! ```
+//!
+//! [`DragonBonesReadyEvent`] means an instance can accept commands.
+//! Check [`DragonBonesTextureStatus`] for its page images. Handle failures
+//! via [`DragonBonesLoadFailedEvent`] and [`DragonBonesCommandError`].
+//! Read [`DragonBonesQuery`] after [`DragonBonesSystems::SyncTransforms`]
+//! in PostUpdate. Wait until [`DragonBonesSystems::SyncAttachments`] for
+//! attached entities. Despawn the request entity to release the armature.
 
 mod asset;
 mod blend;
+mod commands;
+mod debug;
 mod events;
 mod hash;
 mod image_pool;
+mod loading;
 mod material;
 mod math;
 mod player;
 mod render;
 mod runtime;
+mod spatial;
+mod status;
 mod sync;
 
-pub use asset::{AtlasAsset, AtlasAssetLoader, SkeletonAsset, SkeletonAssetLoader};
+// Keep the standalone examples usable without a direct dragonbones-core import.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme {}
+
+pub use asset::{
+    AtlasAsset, AtlasAssetLoader, DragonBonesAssetError, SkeletonAsset, SkeletonAssetLoader,
+};
 pub use blend::DragonBonesBlend;
+pub use debug::{DragonBonesDebugConfig, DragonBonesDebugPlugin};
+pub use dragonbones_core::core::enums::AnimationFadeOutMode as DragonBonesFadeOutMode;
+pub use dragonbones_core::event::EventObject as DragonBonesEventObject;
 pub use dragonbones_core::geom::ColorTransform;
 pub use events::DragonBonesEvent;
+pub use loading::{
+    DragonBonesLoadErrorKind, DragonBonesLoadFailedEvent, DragonBonesReadyEvent, DragonBonesRetry,
+    DragonBonesTexturePage, DragonBonesTextureState, DragonBonesTextureStatus,
+};
 pub use material::DragonBonesMaterial;
 pub use math::{matrix_to_affine3a, slot_z};
 pub use player::{
-    DragonBonesAction, DragonBonesCommand, DragonBonesCommandError, DragonBonesPlayConfig,
+    DragonBonesAction, DragonBonesCommand, DragonBonesCommandError, DragonBonesCommandErrorKind,
+    DragonBonesPlayConfig, DragonBonesStateAction, DragonBonesTarget,
 };
 pub use render::{DragonBonesSlotVisual, SlotRenderKind};
 pub use runtime::{
     DragonBonesArmature, DragonBonesArmaturePhase, DragonBonesArmatureState,
-    DragonBonesBoneAttachment, DragonBonesChildArmature, DragonBonesExtraAtlases,
-    DragonBonesInstance, DragonBonesPlaybackState, DragonBonesPlugin, DragonBonesRuntime,
-    DragonBonesSlot, DragonBonesSorting, DragonBonesSyncConfig, DragonBonesSystems,
+    DragonBonesAttachmentStatus, DragonBonesBoneAttachment, DragonBonesChildArmature,
+    DragonBonesExtraAtlases, DragonBonesInstance, DragonBonesPlaybackState, DragonBonesPlugin,
+    DragonBonesRuntime, DragonBonesSlot, DragonBonesSorting, DragonBonesSyncConfig,
+    DragonBonesSystems,
 };
+pub use spatial::{DragonBonesHit, DragonBonesQuery, DragonBonesQueryError, DragonBonesSlotInfo};
+pub use status::{DragonBonesAnimationStatus, DragonBonesStateId, DragonBonesStateStatus};
 
 pub mod prelude {
     pub use crate::{
-        AtlasAsset, ColorTransform, DragonBonesAction, DragonBonesArmature, DragonBonesBlend,
-        DragonBonesBoneAttachment, DragonBonesChildArmature, DragonBonesCommand, DragonBonesEvent,
-        DragonBonesExtraAtlases, DragonBonesInstance, DragonBonesMaterial, DragonBonesPlayConfig,
-        DragonBonesPlugin, DragonBonesSlot, DragonBonesSlotVisual, DragonBonesSorting,
-        DragonBonesSyncConfig, SkeletonAsset, SlotRenderKind,
+        AtlasAsset, ColorTransform, DragonBonesAction, DragonBonesAnimationStatus,
+        DragonBonesArmature, DragonBonesArmaturePhase, DragonBonesArmatureState,
+        DragonBonesAssetError, DragonBonesAttachmentStatus, DragonBonesBlend,
+        DragonBonesBoneAttachment, DragonBonesChildArmature, DragonBonesCommand,
+        DragonBonesCommandError, DragonBonesCommandErrorKind, DragonBonesDebugConfig,
+        DragonBonesDebugPlugin, DragonBonesEvent, DragonBonesEventObject, DragonBonesExtraAtlases,
+        DragonBonesFadeOutMode, DragonBonesHit, DragonBonesInstance, DragonBonesLoadErrorKind,
+        DragonBonesLoadFailedEvent, DragonBonesMaterial, DragonBonesPlayConfig,
+        DragonBonesPlaybackState, DragonBonesPlugin, DragonBonesQuery, DragonBonesQueryError,
+        DragonBonesReadyEvent, DragonBonesRetry, DragonBonesRuntime, DragonBonesSlot,
+        DragonBonesSlotInfo, DragonBonesSlotVisual, DragonBonesSorting, DragonBonesStateAction,
+        DragonBonesStateId, DragonBonesStateStatus, DragonBonesSyncConfig, DragonBonesSystems,
+        DragonBonesTarget, DragonBonesTexturePage, DragonBonesTextureState,
+        DragonBonesTextureStatus, SkeletonAsset, SlotRenderKind,
     };
 }

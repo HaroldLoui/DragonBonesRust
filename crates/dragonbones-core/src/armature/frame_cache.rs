@@ -21,6 +21,7 @@ use crate::model::ArmatureData;
 pub(super) struct LocalPoseCache {
     records: Vec<LocalPose>,
     components: Vec<f64>,
+    pub(super) variants: PoseVariants,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -95,6 +96,82 @@ impl LocalPoseCache {
     }
 }
 
+/// The last pass can hold the final key instead of wrapping. Flips affect
+/// global matrices as well. Each clip allocates extra index tables only for
+/// variants actually sampled. The global and local pose storage is shared.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct PoseKey {
+    terminal: bool,
+    flip_x: bool,
+    flip_y: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct PoseVariants(HashMap<String, ClipVariants>);
+
+#[derive(Default)]
+struct ClipVariants {
+    active: PoseKey,
+    // At most seven inactive combinations of the three flags.
+    saved: Vec<(PoseKey, AnimationFrameCache)>,
+}
+
+pub(crate) struct ActiveCache<'a> {
+    pub rows: &'a mut AnimationFrameCache,
+    variants: &'a mut PoseVariants,
+    key: PoseKey,
+    pub switched: bool,
+}
+
+impl<'a> ActiveCache<'a> {
+    pub fn new(
+        rows: &'a mut AnimationFrameCache,
+        variants: &'a mut PoseVariants,
+        flip_x: bool,
+        flip_y: bool,
+    ) -> Self {
+        Self {
+            rows,
+            variants,
+            key: PoseKey {
+                terminal: false,
+                flip_x,
+                flip_y,
+            },
+            switched: false,
+        }
+    }
+
+    /// Select after the action axis advanced, so a seek or a large step
+    /// crossing a loop boundary takes effect on this very sample.
+    pub fn select_pass(&mut self, clip: &str, terminal: bool) {
+        self.key.terminal = terminal;
+        let is_default = self.key == PoseKey::default();
+        let variants = &mut self.variants.0;
+        if is_default && variants.is_empty() {
+            return;
+        }
+        let clip = match variants.get_mut(clip) {
+            Some(clip) => clip,
+            None if !is_default => variants.entry(clip.to_owned()).or_default(),
+            None => return,
+        };
+        if clip.active == self.key {
+            return;
+        }
+        self.switched = true;
+        let previous = std::mem::replace(&mut clip.active, self.key);
+        if let Some((key, rows)) = clip.saved.iter_mut().find(|(key, _)| *key == self.key) {
+            *key = previous;
+            std::mem::swap(self.rows, rows);
+        } else if self.rows.cached_frames.iter().any(|&set| set) {
+            let fresh = self.rows.empty_like();
+            clip.saved
+                .push((previous, std::mem::replace(self.rows, fresh)));
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct AnimationFrameCache {
     pub cached_frames: Vec<bool>,
@@ -104,6 +181,20 @@ pub struct AnimationFrameCache {
 }
 
 impl AnimationFrameCache {
+    fn empty_like(&self) -> Self {
+        let empty = |rows: &HashMap<String, Vec<i32>>| {
+            rows.iter()
+                .map(|(name, row)| (name.clone(), vec![-1; row.len()]))
+                .collect()
+        };
+        Self {
+            cached_frames: vec![false; self.cached_frames.len()],
+            bone_indices: empty(&self.bone_indices),
+            slot_indices: empty(&self.slot_indices),
+            rate: self.rate,
+        }
+    }
+
     // The public per-target rows are fast, directly indexed views of the active
     // animation. Refresh them only on a rebind, reusing their existing capacity.
     pub(crate) fn bind(&self, host: &ArmatureData, bones: &mut [Bone], slots: &mut [Slot]) {

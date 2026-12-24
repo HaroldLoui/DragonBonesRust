@@ -9,9 +9,9 @@
 //! 主要对齐点（行号基准 = `DragonBonesJS/DragonBones/src/dragonBones/factory/BaseFactory.ts`）：
 //! - [`BuildArmaturePackage`]：1017-1027
 //! - [`BaseFactory::parse_dragon_bones_data`] / [`BaseFactory::parse_texture_atlas_data`]：353-373 / 402-409
-//! - [`BaseFactory::fill_build_armature_package`]：110-166（skin 回退两怪癖）
-//! - [`BaseFactory::_build_bones`] / [`BaseFactory::_build_slots`] / [`BaseFactory::_build_constraints`]：168-173 / 177-224 / 226-252
-//! - [`BaseFactory::_build_child_armature`] / [`BaseFactory::_get_slot_display`]：254-256 / 258-322
+//! - `BaseFactory::fill_build_armature_package`：110-166（skin 回退两怪癖）
+//! - `BaseFactory::_build_bones` / `BaseFactory::_build_slots` / `BaseFactory::_build_constraints`：168-173 / 177-224 / 226-252
+//! - `BaseFactory::_build_child_armature` / `BaseFactory::_get_slot_display`：254-256 / 258-322
 //! - [`BaseFactory::build_armature`]：701-716（F3.11 收尾 `invalidUpdate` + `advanceTime(0.0)`）
 
 use crate::animation::world_clock::{
@@ -870,6 +870,49 @@ impl BaseFactory {
         ))
     }
 
+    /// Refresh active and inactive display frames on one registered page.
+    /// The caller must advance the armature once after changing its textures.
+    pub fn refresh_atlas_page(&mut self, id: ArmatureIdx, atlas_name: &str, page: usize) {
+        let Some(data) = self
+            .atlas_map
+            .get(atlas_name)
+            .and_then(|pages| pages.get(page))
+        else {
+            return;
+        };
+        let Some(Some(armature)) = self.armatures.get_mut(id.index()) else {
+            return;
+        };
+        // Let Slot::update consume texture changes even if the paused
+        // playhead lands on exactly the same cached pose.
+        armature.cache_frame_index = -1;
+        for slot in armature.slots.iter_mut() {
+            for index in 0..slot.display_frames.len() {
+                let frame = &slot.display_frames[index];
+                let Some(atlas) = frame
+                    .texture_atlas
+                    .as_ref()
+                    .filter(|at| at.name == atlas_name && at.index == page)
+                else {
+                    continue;
+                };
+                let Some(texture) = frame
+                    .texture_data
+                    .as_ref()
+                    .and_then(|old| data.textures.get(&old.name))
+                else {
+                    continue;
+                };
+                slot.replace_shared_texture(
+                    Some(Arc::clone(texture)),
+                    data.scale,
+                    Some(atlas.clone()),
+                    index as i32,
+                );
+            }
+        }
+    }
+
     /// Re-resolves one slot's current texture from its recorded atlas page.
     ///
     /// Used after `update_texture_atlases` / an adapter atlas-page swap so the
@@ -969,7 +1012,7 @@ impl BaseFactory {
     ///
     /// 官方 `dispose` 不做清场：`_lockUpdate = true` 后 `_dragonBones.bufferObject(this)`，
     /// 真正 `_onClear` 由下一次全局 `DragonBones.advanceTime` 开头的 `_objects` flush
-    /// 执行（Armature.ts:122-180）。Rust 的 [`Self::flush_recycles`] 承担同一时机。
+    /// 执行（Armature.ts:122-180）。Rust 的 `Self::flush_recycles` 承担同一时机。
     ///
     /// 可观察效果（测试见 `tests/lifecycle.rs`）：
     /// - 本帧内 `armature(idx)` 仍可查询、仍挂在 clock 成员表里，但 `advance_one`
@@ -1274,6 +1317,9 @@ impl BaseFactory {
                 | DisplayKind::Path { .. } => None,
             });
         slot.replace_display(handle, display_index);
+        // The cached bone pose remains valid. Only the early-out for the
+        // current frame must be invalidated to flush slot display changes.
+        armature.cache_frame_index = -1;
         true
     }
 
@@ -1420,14 +1466,18 @@ impl BaseFactory {
             }
             replacements.push((slot_index, displays.map(<[_]>::to_vec)));
         }
+        // A failed cross-data lookup must not erase the target when override
+        // is enabled. Only clear unmatched slots as part of a successful swap.
+        if !replacements.iter().any(|(_, displays)| displays.is_some()) {
+            return false;
+        }
         // Skin membership controls slot cache eligibility. Rebind even when
         // the next tick lands on the same cached frame (e.g. while paused).
-        if !replacements.is_empty() && self.armature(armature_idx).cache_frame_rate() > 0.0 {
+        if self.armature(armature_idx).cache_frame_rate() > 0.0 {
             self.armature_mut(armature_idx)
                 .animation
                 .mark_animation_dirty();
         }
-        let mut success = false;
         for (slot_index, displays) in replacements {
             if let Some(displays) = displays {
                 // 先解析纹理（不可变借用），再拿槽的可变借用。
@@ -1442,7 +1492,23 @@ impl BaseFactory {
                 let armature = self.armature_mut(armature_idx);
                 let slot = &mut armature.slots[slot_index];
                 slot.set_display_frame_count(displays.len());
+                // The low-level setter mirrors TS and only truncates the
+                // vector. Refresh a presentation whose frame disappeared.
+                if slot
+                    .display_frame
+                    .is_some_and(|index| index >= displays.len())
+                {
+                    slot.invalid_update();
+                }
                 for (index, (display, texture)) in displays.into_iter().zip(textures).enumerate() {
+                    // A skin supplies a complete replacement for each selected
+                    // frame. An earlier named override would still win when
+                    // resolving its pivot, geometry or bounding box.
+                    if slot.display_frames[index].display_data.take().is_some()
+                        && slot.display_index == index as i32
+                    {
+                        slot.display_data_dirty = true;
+                    }
                     let index = index as i32;
                     slot.replace_shared_raw_display(display.clone(), index);
                     if let Some((texture, atlas_scale, atlas)) = texture {
@@ -1457,13 +1523,13 @@ impl BaseFactory {
                     });
                     slot.replace_display(handle, index);
                 }
-                success = true;
             } else if is_override {
-                let armature = self.armature_mut(armature_idx);
-                armature.slots[slot_index].set_display_frame_count(0);
+                let slot = &mut self.armature_mut(armature_idx).slots[slot_index];
+                slot.set_display_frame_count(0);
+                slot.invalid_update();
             }
         }
-        success
+        true
     }
 
     /// 对齐 `BaseFactory.replaceAnimation`（BaseFactory.ts:939-984）的 animation map

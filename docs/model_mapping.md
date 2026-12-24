@@ -538,20 +538,18 @@ ame: String` | `""`（兼作 init 幂等判定） |
 `NullArmatureProxy`（= jsdump `EvProxy`，`derive(Default)`）：`armature: Option<ArmatureIdx>` = `None`、
 `listeners: HashMap<String, Vec<DbEventListener>>` = `{}`。
 
-`EventObject` 默认 = `_onClear`（event_object.rs，阶段 3 最小骨架）：
+`EventObject` 的初值对应 `_onClear`。动画事件在创建时保存片段名与状态身份。
 
 | TS | Rust | 默认值（= `_onClear`） |
 |---|---|---|
 | `time` | `time: f64` | `0.0` |
 | `type` | `event_type: String` | `""`（§1 `type` 规则加 `event_` 前缀） |
-| 
-ame` | 
-ame: String` | `""` |
+| `name` | `name: String` | `""` |
 | `armature` | `armature: Option<ArmatureIdx>` | `None` |
 | `bone` / `slot` | `Option<BoneIdx>` / `Option<SlotIdx>` | `None`（TS 对象引用 → 本骨架内索引，D-4.20） |
 | `actionData` | `action_data: Option<ActionData>` | `None`（TS 引用 → 克隆，D-4.20） |
 | `data` | `data: Option<Box<UserData>>` | `None` |
-| `animationState` | 未落地 | 阶段 4/5 TODO（类型尚不存在） |
+| `animationState` | `animation_name: Option<Arc<str>>`、`state_id: Option<StateId>` | `None`，身份只在所属骨架内有效 |
 
 另含事件名 9 常量（EventObject.ts:46-134）与 `action_data_to_instance`（:139-159）。
 
@@ -591,9 +589,9 @@ ext_member_token = 1` | 成员表保留插入序 + tombstone；`update_time` 是
 | `ClockArena` | `slots: Vec<Option<WorldClock>>` | `insert` 只分配 ID；父子关系走 `attach_clock`（拒绝 `ClockError::Cycle`） |
 | `RuntimeCtx<'a>` | `armatures: &'a mut [Option<Armature>]`、`clocks: &'a mut ClockArena`、`pending_events: &'a mut Vec<EventObject>`、`current_armature/current_clock: Option<_>` | 推进期借用视图；当前骨架已 take，反查自身返回 `None`；`buffer_event` 只追加 |
 | `RuntimeCtxError` / `ClockError` / `StateArenaError` | `thiserror::Error` + `Result` | 见 §1「错误风格适用范围」 |
-| `Animation` | `armature: Option<ArmatureIdx> = None`、`states: StateArena<AnimationState>`、`play_order: Vec<StateId> = []`、`last_state: Option<StateId> = None`、`blend_states: HashMap<BlendStateKey, BlendState> = {}`、`pending_child_animations: Vec<String> = []`、`time_scale = 1.0`、`inherit_time_scale = 1.0`、`animation_dirty/cache_frame_invalidated = false` | `play_order` 承载 TS 播放顺序；`pending_child_animations` 是 D-4.36 的延迟入口 |
+| `Animation` | `armature: Option<ArmatureIdx> = None`、`states: StateArena<AnimationState>`、`play_order: Vec<StateId> = []`、`last_state: Option<StateId> = None`、`start_order = 0`、`blend_states: HashMap<BlendStateKey, BlendState> = {}`、`pending_child_animations: Vec<String> = []`、`time_scale = 1.0`、`inherit_time_scale = 1.0`、`animation_dirty/cache_frame_invalidated = false` | `play_order` 承载 TS 混合顺序。`primary_state()` 按启动先后选最近仍在场的顶层状态。`pending_child_animations` 是 D-4.36 的延迟入口 |
 | `StateId` / `StateArena<T>` | `StateId { slot: u32, generation: u32 }`；arena slots + free list | 回收不移动其它 ID；复用递增 generation，旧 ID 失效 |
-| `AnimationState` | `name/animation_name/group = ""`、`layer = 0`、`action_enabled/additive/display_control/reset_to_pose = false`、`blend_type: AnimationBlendType = None`、`play_times = 1`、`current_play_times = 0`、`time_scale = 1.0`、`parameter_x/y = 0.0`、`position = 0.0`、`duration = 0.0`、`weight = 1.0`、`fade_time = 0.0`、`time = 0.0`、`fade_progress = 0.0`、`weight_result = 0.0`、`fade_state = FadeIn`、`sub_fade_state = Start`、`playhead_state = STOPPED`、`timeline_dirty = RebuildAll`、六组 timeline Vec = `[]`、`parent/id/armature = None` | 组顺序与 pose fallback 见 `animation_state.rs`。`AnimationConfig.bone_mask` 保留 `Vec<String>`，运行时 `BoneMask` 按需分配并记录名称出现次数。 |
+| `AnimationState` | `name/animation_name/group = ""`、`layer = 0`、`action_enabled/additive/display_control/reset_to_pose = false`、`blend_type: AnimationBlendType = None`、`play_times = 1`、`current_play_times = 0`、`time_scale = 1.0`、`parameter_x/y = 0.0`、`position = 0.0`、`duration = 0.0`、`weight = 1.0`、`fade_time = 0.0`、`time = 0.0`、`fade_progress = 0.0`、`weight_result = 0.0`、`fade_state = FadeIn`、`sub_fade_state = Start`、`playhead_state = STOPPED`、`timeline_dirty = RebuildAll`、六组 timeline Vec = `[]`、`parent/id/armature = None`、`started = 0` | 组顺序与 pose fallback 见 `animation_state.rs`。`AnimationConfig.bone_mask` 保留 `Vec<String>`，运行时 `BoneMask` 按需分配并记录名称出现次数。 |
 | `BlendStateKey` / `BlendState` | key = `{ kind: BlendStateKind, target_name: String }`；state = `{ dirty: u32 = 0, layer = 0, left_weight/layer_weight/blend_weight = 0.0 }` | key 只做 lookup，不决定 writer 顺序 |
 | `TimelineInstance` | `id`、`base: BaseTimelineState`、`timeline_type`、`target: TimelineTarget`、`blend_key: Option<BlendStateKey>`、IR offset/值缓冲字段 | 具体轴见 `animation/timeline_states/*`；细节以源码为准 |
 
@@ -629,7 +627,7 @@ ull`（fill 失败/数据缺失）（base_factory.rs 方法文档） |
 | D-4.17 | `Slot._onClear:279` 递归 `eachDisplay.dispose()`（子骨架）与 `Armature._onClear:123-124` `_clock.remove` | `Slot::on_clear` 只做本地复位 + adapter 分发；子骨架递归由 `BaseFactory` 的帧首 `flush_recycles`/`dispose_armature_now` BFS 实现，clock detach 在 factory 释放 arena slot 前完成 | `on_clear` 拿不到 `RuntimeCtx`（阶段 3 借用契约）；唯一关系 owner 为 `BaseFactory`，详见阶段 4 任务 1 / 阶段 5 任务 2 |
 | D-4.18 | `Slot.ts:541 / :549` 子骨架 clock 继承、`:554` `cacheFrameRate` 写回 data（`armatureData.cacheFrames` setter） | child clock detach/inherit 已由 RuntimeCtx 关系入口接线；`:554` 调 child `set_cache_frame_rate`（D-6.2） | clock 行为经 `world_clock`/`armature_unit` 测试；cache 由 `tests/cache.rs` 覆盖 |
 | D-4.19 | 指南 F3.1「9 素材全部无约束」实测为错误事实；TS `Constraint.ts:72/:87/:198` `_scaleEnabled` 整行注释（TODO） | **IK 约束阶段 3 提前实现（F3.1 勘误）**：原始 JSON 键是 `constraint` 之外的 **`"ik"`**——`龙`（IK_L/IK_R，weight=0）与 `Rooster_Ani/Blend/P1`（bone_ik/bone_ik1，weight 缺省 1.0）共 4 个 IK 走真身；Path 仍为 stub（0 素材，真身留 P1-2）；同时忽略 `scale_enabled` | 静姿态差分证明必须真身——否则 rotation 回填链（`updateByConstraint` → `isCache=true` → `fromMatrix`）缺失，龙素材 rotation 必错；`scale_enabled` 忽略 = 对齐 TS 现状（constraint.rs 模块文档） |
-| D-4.20 | `EventObject.bone/slot` 存对象引用、`actionData` 存引用、含 `animationState` 字段 | `bone/slot` 存本骨架内索引（`Option<BoneIdx>` / `Option<SlotIdx>`）+ 冗余名字；`action_data` 存克隆；不存 `animation_state` | D-3.2 / D-1.1；`animationState` 虽在 TS 写入，但核心与 golden 不读取（F4.27），因此不引入跨 StateArena 的生命周期引用；监听器修改克隆 `UserData` 不会写回 data |
+| D-4.20 | 事件通过 `bone/slot`、`actionData`、`animationState` 引用运行时对象 | 骨骼和槽保留索引与名称，动作数据克隆。动画事件在入队前记录 `animation_name` 与带代次的 `StateId`。Bevy 代理派发时再保存实体、根实体与装配代次 | 事件在状态已淡出或实体已回收时仍可识别原来源。监听器修改克隆的数据不会写回素材。见 [Core 事件测试](../crates/dragonbones-core/tests/event_dispatch.rs)和 [Bevy 事件归属](design/bevy_public_api_review.md#events) |
 | D-4.21 | jsdump `NullSlot._onUpdateDisplay` 的 `this._rd = this._display \|\| this._rawDisplay` 赋值 | `NullSlotAdapter::update_display` 纯 no-op | 该字段全库无消费者；Rust adapter 不持有 Slot 状态（trait 方法不带状态参，D-3.4 签名冻结）——阶段 7 扩 trait 签名时再议（slot.rs trait/adapter 文档） |
 | D-4.22 | `_getSlotDisplay:307` `armatureDisplayData.armature = childArmature.armatureData`（data 层写回，`_buildChildArmature` 递归链上） | 不复刻 | Rust data 层不可变（D-3.3 / F3.3）；该字段 TS 只写不读（grep 零消费者：仅 parser 初始化 + 本行写入）→ 零行为影响（base_factory.rs `_get_slot_display` 注） |
 | D-4.23 | `parseDragonBonesData:482` 
@@ -650,12 +648,12 @@ ormalRadians` 无对应参数，阶段 6 扩签名时补（armature.rs 方法文
 | D-4.35 | 运行时 `Slot.z_index` 为 `i32`（TS `_zIndex` 为 number；SlotZIndex blend 可产生小数、排序用原值） | **阶段 6 已关闭**：`SlotData.z_index` / `Slot.z_index` 改为 `f64`；排序键为 `f64`，SlotZIndex blend 不再截断 | `tests/armature_unit.rs` + `timeline_states/slot.rs` 分数测试 |
 | D-4.36 | 子骨架 animation inheritance 的状态创建：官方在 `playConfig` 内**同步**调用 `child.animation.fadeIn`（`Animation.ts:443-452`） | Rust 在 `play_config` 将请求压入 `pending_child_animations`，同一帧 `Armature::advance_time` 尾部通过 `process_child_animation_requests` 排空（`player.rs` / `armature.rs`） | 借用边界（play 路径不持 `RuntimeCtx`）；常规父先子后顺序下，`play()` 返回时 Rust 子状态仍在队列中。连续推进两帧的父子播放时间及事件顺序已与 JS 对拍（`tools/child_timing_dump.mjs`）。若重新挂接本帧已推进的子骨架，首次推进仍可能延后一帧 |
 | D-5.1 | 全局 `BaseObject` TypeId 池、`setMaxCount`/`clearPool`/`hashCode` 公共调参 | 删除；对象复用由 arena/free 栈与 `Vec` 容量承担，生命周期语义由 `pending_recycles` 承担 | 运行时零调用；无动画可观察行为（`core/base_object.rs` 已删除，`tests/pool.rs` 已移除） |
-| D-5.2 | `AnimationState` fade 完成后从活动表移除，但下一帧才 `bufferObject` 清场（Animation.ts:199,238） | `StateArena` 立即释放 + generation 失效 | 事件不存 `animationState`（D-4.20），parent/child 引用已解除；无观察面 |
+| D-5.2 | `AnimationState` fade 完成后从活动表移除，但下一帧才 `bufferObject` 清场（Animation.ts:199,238） | `StateArena` 立即释放 + generation 失效 | 事件只保存播放身份和片段名快照（D-4.20）。父子引用已解除，过期身份不会指向新的播放 |
 | D-5.3 | `EventObject` 派发后下一帧 `returnToPool`；Armature action 队列事件处理完 `returnToPool` | 派发调用栈结束后直接 drop；action 事件随 `advanceTime` 结束 drop | 回调签名 `Fn(&EventObject)` 使引用不可逃逸，克隆是独立所有权；无观察面 |
 | D-5.4 | listener 可通过 `event.armature.animation` 同步改状态/销毁骨架 | core 监听器只有 `Fn(&EventObject)`，不能取得 `&mut BaseFactory`；Bevy 层转成事件后由后续 system 执行变更 | 避免 `Rc<RefCell<BaseFactory>>` 与借用冲突；不影响数值 golden（无 golden 用 listener 改状态） |
 | D-5.5 | `bufferEvent` / `bufferObject` 的对象身份去重 | 值语义不去重（同值事件保留）；dispose 重复调用由 `lock_update` 幂等 | D-4.33 的延续 |
 | D-5.6 | `Armature.dispose` 的“上锁 + 下一帧清场” | `dispose_armature` = 上锁 + `pending_recycles.push(Armature)`；帧首 `flush_recycles` 做 BFS/clock detach/`on_clear`/`free.push` | 撤销 D-4.31 的一帧提前偏差（`tests/lifecycle.rs`） |
-| D-6.1 | 官方缓存帧表存放在共享 `DragonBonesData/AnimationData` | per-Armature `FrameCache`（`frames` 扁平 10 f64/槽 + 每动画 `cachedFrames`/bone/slot 索引表） | data 不可变（D-3.3）；数值对拍 `tests/cache.rs` 121 帧全等 |
+| D-6.1 | 官方缓存帧表存放在共享 `DragonBonesData/AnimationData` | 每个骨架持有 `FrameCache`，每条全局记录占 10 个 f64。按是否为最后一轮、骨架水平与垂直翻转按需切换索引表。每片段至多八种组合，共用姿势存储 | 数据层不可变。即使跳过整轮后数字帧号相同，末帧插值也可能不同。见 [缓存变体](../crates/dragonbones-core/tests/cache_variants.rs)和 [121 帧对拍](../crates/dragonbones-core/tests/cache.rs) |
 | D-6.2 | `ArmatureData.cacheFrameRate` setter 写 data（`Armature.ts:768-779` + `ArmatureData.ts:269-278`） | 每 Armature `runtime_cache_frame_rate` + `FrameCache::initialize`；factory `set_armature_cache_frame_rate` 按 TS 两层语义：`>0` 时整段早退且**不赋值**（getter/帧表保持一致），外层已进入时递归 `slot.child_armature`（去重防环）；`cache_rates` 记实际生效值 | 不修改 data；第二次设置不再出现 getter 报新值而表仍旧值；`tests/cache.rs` 覆盖 24→30 一致性与子骨架递归 |
 | D-6.3 | Bone/Slot `_cachedFrameIndices` 是共享引用（官方会回填缓存，Bone.ts:393 / Slot.ts:712） | 从缓存表**克隆**到运行时对象（`animation_dirty` 时挂载一次，非每帧）；共享化需可变共享/原子，收益与风险不划算，保持克隆 | 同值；避免生命周期/并发问题；记录为已知取舍 |
 | D-6.4 | `Slot/Armature::contains_point/intersects_segment` 官方会更新矩阵，Rust 需 `&mut self`；Slot 还需父骨参数 | 已改 `&mut self`（Slot 额外传 `parent: &Bone`）；`Armature.contains_point` 仍返回 bool | P1-3；`tests/bounding_box.rs` |

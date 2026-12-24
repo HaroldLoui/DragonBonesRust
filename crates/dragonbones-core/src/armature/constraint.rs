@@ -14,13 +14,13 @@
 //! 的 switch 分派（BaseFactory.ts:229-248）；`PathConstraint`（:230-834）**结构在、
 //! 不执行**——factory 对 Path 数据 warn 跳过 → 运行期恒不可达（P1-2 阶段 6 接真身）。
 //! TS `Constraint.ts:72/87/198` 把 `_scaleEnabled` 整行注释（TODO）→ Rust 同样
-//! **忽略 `scale_enabled`**（对齐 TS 现状，[`Self::init`] 内注明）。
+//! **忽略 `scale_enabled`**（对齐 TS 现状，[`Constraint::init`] 内注明）。
 //!
 //! ## 借用方案（本任务核心）
 //!
 //! 触发点保持现状：root 骨 `Bone::update` ① 分支选择段（Bone.ts:376-382/402-408；
 //! Surface.ts:493-499/519-525 逐字同构），在 transform_dirty 消费（:417）之前，
-//! 经 `Bone::run_constraints` 以三段骨表调用 [`Self::update`]：
+//! 经 `Bone::run_constraints` 以三段骨表调用 [`Constraint::update`]：
 //!
 //! | 区 | 内容 | 约束用途 |
 //! |---|---|---|
@@ -34,7 +34,7 @@
 //! |---|---|---|
 //! | :207 `_root.updateByConstraint()` | `root.update_by_constraint(left, …)` | root 祖先区间 `[0,root)` 单切片可构造 → 走 bone.rs 原签名 |
 //! | :210 `_bone.updateByConstraint()` | `bone.update_by_constraint_resolved(parent, host, …)` | chain 祖先区间 `[0,chain)` **跨三段且含 root 自身**，无法构成单一 `&mut [Bone]` → parent/宿主预解析成两个显式借用，TS:448/:450 判定与矩阵回填语义不变 |
-//! | :211 `_computeB()` / :214 `_computeA()` | [`compute_b`] / [`compute_a`] | 逐行翻译 |
+//! | :211 `_computeB()` / :214 `_computeA()` | `compute_b` / `compute_a` | 逐行翻译 |
 //!
 //! 触发之后：chain 骨在同帧靠后的循环序吃到 `transform_dirty`（:207/:210 的
 //! `:453` 无条件置脏），自身 `update` ② 因 `_localDirty == false`（仅
@@ -237,8 +237,8 @@ impl Constraint {
     ///
     /// # Panics
     /// - chain 骨 `idx <= root` 或 `idx` 越界：`chain.parent == root` ⟹ F3.2 ⟹
-    ///   `idx > root`，违反属数据/排序错误（见 [`Self::update_ik`]）。
-    /// - root 的父骨不在 `left`：违反 F3.2 拓扑序（[`compute_b`] 内 expect）。
+    ///   `idx > root`，违反属数据/排序错误（见 `Self::update_ik`）。
+    /// - root 的父骨不在 `left`：违反 F3.2 拓扑序（`compute_b` 内 expect）。
     pub fn update(
         &mut self,
         root: &mut Bone,

@@ -1215,7 +1215,13 @@ impl ObjectDataParser {
         let mut height = 0.0;
         let mut vertices = Vec::new();
 
-        if let Some(raw_vertices) = raw.get(VERTICES).and_then(Value::as_array) {
+        // A malformed polygon has no usable area. Keep the bounding-box
+        // display so adapters can report it, without reading an unpaired y.
+        if let Some(raw_vertices) = raw
+            .get(VERTICES)
+            .and_then(Value::as_array)
+            .filter(|v| v.len() >= 6 && v.len().is_multiple_of(2))
+        {
             vertices.resize(raw_vertices.len(), 0.0);
             let mut i = 0;
             while i < raw_vertices.len() {
@@ -1246,7 +1252,7 @@ impl ObjectDataParser {
             width -= x;
             height -= y;
         } else {
-            log::warn!("Data error.\n Please reexport DragonBones Data to fixed the bug.");
+            log::warn!("A polygon bounding box needs at least three pairs of coordinates");
         }
 
         (BoundingBoxKind::Polygon { x, y, vertices }, width, height)

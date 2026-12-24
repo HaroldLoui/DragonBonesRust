@@ -14,8 +14,9 @@ use crate::render::{
     update_surface_positions, update_unskinned_positions, update_weighted_positions,
 };
 use crate::runtime::{
-    ArmatureBinding, DragonBonesBoneAttachment, DragonBonesChildArmature, DragonBonesInstance,
-    DragonBonesRuntime, DragonBonesSlot, DragonBonesSyncConfig,
+    ArmatureBinding, DragonBonesAttachmentStatus, DragonBonesBoneAttachment,
+    DragonBonesChildArmature, DragonBonesInstance, DragonBonesRuntime, DragonBonesSlot,
+    DragonBonesSyncConfig,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -448,28 +449,32 @@ fn sync_material(
 /// direct `GlobalTransform` writes do not mark descendants as changed).
 pub(crate) fn sync_bone_attachments(
     runtime: NonSend<DragonBonesRuntime>,
-    instances: Query<&DragonBonesInstance>,
-    roots: Query<&GlobalTransform, Without<DragonBonesBoneAttachment>>,
-    mut attachments: Query<(&DragonBonesBoneAttachment, &mut GlobalTransform)>,
+    roots: Query<(&DragonBonesInstance, &GlobalTransform), Without<DragonBonesBoneAttachment>>,
+    mut attachments: Query<(
+        &DragonBonesBoneAttachment,
+        &mut GlobalTransform,
+        &mut DragonBonesAttachmentStatus,
+    )>,
 ) {
-    for (attachment, mut global) in &mut attachments {
-        let Ok(instance) = instances.get(attachment.root) else {
+    for (attachment, mut global, mut status) in &mut attachments {
+        let Ok((instance, root)) = roots.get(attachment.root) else {
+            status.set_if_neq(DragonBonesAttachmentStatus::MissingRoot);
             continue;
         };
-        let Some(armature) = runtime.armature(instance.armature) else {
+        if !runtime
+            .bindings
+            .get(&instance.armature)
+            .is_some_and(|b| b.root == attachment.root)
+        {
+            status.set_if_neq(DragonBonesAttachmentStatus::MissingRoot);
+            continue;
+        }
+        let Some(bone) = runtime.bone_transform(instance.armature, &attachment.bone) else {
+            status.set_if_neq(DragonBonesAttachmentStatus::MissingBone);
             continue;
         };
-        let Some(bone_idx) = armature.get_bone(&attachment.bone) else {
-            continue;
-        };
-        let Some(bone) = armature.bones.get(bone_idx.index()) else {
-            continue;
-        };
-        let Ok(root) = roots.get(attachment.root) else {
-            continue;
-        };
-        let bone_world = matrix_to_affine3a(&bone.base.global_transform_matrix, 0.0);
-        let world = root.affine() * bone_world * attachment.offset.compute_affine();
+        let world = root.affine() * bone * attachment.offset.compute_affine();
         write_global_transform(&mut global, world);
+        status.set_if_neq(DragonBonesAttachmentStatus::Attached);
     }
 }

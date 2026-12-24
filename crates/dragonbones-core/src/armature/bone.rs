@@ -4,7 +4,7 @@
 //! 1. 字段全集 + `Default`（逐行对齐 `_onClear`，Bone.ts:92-107 + super）；
 //! 2. [`Bone::init`]（TS:345-361）——幂等 guard、按名解析父骨、D-3.3 缓存；
 //! 3. [`Bone::update`]（TS:365-441）——四分支脏标记机（含 Surface 覆盖的分派）；
-//! 4. [`Bone::update_global_transform_matrix`]（TS:109-330）——offsetMode 三分支 +
+//! 4. `Bone::update_global_transform_matrix`（TS:109-330）——offsetMode 三分支 +
 //!    inherit 大分支的两条数学路径，全阶段最关键 220 行；
 //! 5. [`BoneRuntime`]——普通骨/Surface 的运行时载荷枚举（指南任务 4 形态），
 //!    Surface 载荷与算法体在 `surface.rs`。
@@ -865,7 +865,7 @@ impl Bone {
     ///
     /// 调用链（阶段 3 收口，F3.1 已证伪「无约束」）：`Constraint::update` →
     /// `_root.updateByConstraint()`（Constraint.ts:207）——root 祖先区间
-    /// `[0, root)` 单切片可构造 → 走本签名；链骨走 [`Self::update_by_constraint_resolved`]。
+    /// `[0, root)` 单切片可构造 → 走本签名；链骨走 `Self::update_by_constraint_resolved`。
     ///
     /// `flip_*` 与 [`Self::update`] 同义（:450 的 `_updateGlobalTransformMatrix(true)`
     /// 读 armature flip，参数化下传）。

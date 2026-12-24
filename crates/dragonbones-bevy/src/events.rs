@@ -26,6 +26,9 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
+
+use crate::DragonBonesStateId;
 
 use bevy::prelude::*;
 use dragonbones_core::armature::{ArmatureIdx, ArmatureProxy, NullArmatureProxy};
@@ -34,6 +37,15 @@ use dragonbones_core::event::{DbEventListener, EventDispatcher, EventObject, Lis
 /// One DragonBones animation event, mirrored into Bevy as a [`Message`].
 #[derive(Message, Debug, Clone, PartialEq)]
 pub struct DragonBonesEvent {
+    /// The emitting entity, which can be a nested armature.
+    pub entity: Entity,
+    /// Outermost armature entity, suitable for finding the game character.
+    pub root_entity: Entity,
+    /// Clip at emission. The event name remains in `event.name`.
+    pub animation: Option<Arc<str>>,
+    /// The playback that emitted the event. A completed fade may have
+    /// already retired this identity when the event is read.
+    pub state_id: Option<DragonBonesStateId>,
     /// Armature instance that emitted the event (core arena index; matches
     /// [`crate::DragonBonesInstance::armature`]).
     pub armature: ArmatureIdx,
@@ -51,33 +63,64 @@ impl DragonBonesEvent {
     }
 }
 
-/// Queue shared between the non-send armature proxies and the draining Bevy
-/// system.
-///
-/// Non-send resource: the core factory (and its proxies) is non-send, so the
-/// queue does not need a mutex; `RefCell` borrows are never held across a
-/// dispatch/drain boundary, so no panics are possible.
-#[derive(Default)]
-pub(crate) struct DragonBonesEventQueue {
-    events: Rc<RefCell<Vec<DragonBonesEvent>>>,
+#[derive(Clone, Copy)]
+struct Owner {
+    entity: Entity,
+    root_entity: Entity,
+    instance: u64,
 }
 
-impl Clone for DragonBonesEventQueue {
-    fn clone(&self) -> Self {
-        Self {
-            events: Rc::clone(&self.events),
-        }
-    }
+#[derive(Default)]
+struct Queue {
+    events: Vec<DragonBonesEvent>,
+    owners: bevy::platform::collections::HashMap<ArmatureIdx, Owner>,
+    next_instance: u64,
 }
+
+/// Record the full Bevy entity generations at proxy dispatch. Looking them up
+/// when the queue drains would alias a new build after Core index reuse.
+#[derive(Default, Clone)]
+pub(crate) struct DragonBonesEventQueue(Rc<RefCell<Queue>>);
 
 impl DragonBonesEventQueue {
-    fn push(&self, event: DragonBonesEvent) {
-        self.events.borrow_mut().push(event);
+    pub(crate) fn bind(&self, id: ArmatureIdx, entity: Entity, root_entity: Entity) -> u64 {
+        let mut queue = self.0.borrow_mut();
+        let instance = queue.next_instance;
+        queue.next_instance = instance
+            .checked_add(1)
+            .expect("armature build id exhausted");
+        queue.owners.insert(
+            id,
+            Owner {
+                entity,
+                root_entity,
+                instance,
+            },
+        );
+        instance
     }
 
-    /// Takes every queued event, leaving the queue empty.
-    pub(crate) fn drain(&self) -> Vec<DragonBonesEvent> {
-        std::mem::take(&mut *self.events.borrow_mut())
+    pub(crate) fn unbind(&self, id: ArmatureIdx) {
+        self.0.borrow_mut().owners.remove(&id);
+    }
+
+    fn push(&self, armature: ArmatureIdx, event: &EventObject) {
+        let mut queue = self.0.borrow_mut();
+        // A child removed independently can still be alive in Core.
+        let Some(owner) = queue.owners.get(&armature).copied() else {
+            return;
+        };
+        queue.events.push(DragonBonesEvent {
+            entity: owner.entity,
+            root_entity: owner.root_entity,
+            state_id: event.state_id.map(|state| DragonBonesStateId {
+                instance: owner.instance,
+                state,
+            }),
+            animation: event.animation_name.clone(),
+            armature,
+            event: event.clone(),
+        });
     }
 }
 
@@ -126,10 +169,7 @@ impl EventDispatcher for BevyArmatureProxy {
         // `EventObject.armature` is set by core before dispatch; fall back to the
         // armature recorded by `db_init` for defensive completeness.
         if let Some(armature) = event.armature.or(self.inner.armature) {
-            self.queue.push(DragonBonesEvent {
-                armature,
-                event: event.clone(),
-            });
+            self.queue.push(armature, event);
         }
     }
 }
@@ -157,10 +197,10 @@ impl ArmatureProxy for BevyArmatureProxy {
 /// Runs after [`crate::DragonBonesSystems::Advance`]'s advance step, so events
 /// produced by this frame's animation update are readable in the same frame.
 pub(crate) fn forward_dragonbones_events(
-    queue: NonSendMut<DragonBonesEventQueue>,
+    queue: NonSend<DragonBonesEventQueue>,
     mut writer: MessageWriter<DragonBonesEvent>,
 ) {
-    for event in queue.drain() {
+    for event in queue.0.borrow_mut().events.drain(..) {
         writer.write(event);
     }
 }
@@ -174,15 +214,22 @@ mod tests {
         let queue = DragonBonesEventQueue::default();
         let mut proxy = BevyArmatureProxy::new(queue.clone());
         proxy.db_init(ArmatureIdx(0));
+        let first = Entity::from_raw_u32(1).unwrap();
+        let next = Entity::from_raw_u32(2).unwrap();
+        queue.bind(ArmatureIdx(0), first, first);
         let event = EventObject {
             event_type: "start".to_owned(),
             armature: Some(ArmatureIdx(0)),
             ..EventObject::default()
         };
         proxy.dispatch_db_event("start", &event);
-        let drained = queue.drain();
-        assert_eq!(drained.len(), 1);
-        assert_eq!(drained[0].event_type(), "start");
-        assert!(queue.drain().is_empty());
+        queue.unbind(ArmatureIdx(0));
+        queue.bind(ArmatureIdx(0), next, next);
+        let events = &queue.0.borrow().events;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type(), "start");
+        assert_eq!(events[0].entity, first);
+        assert_eq!(events[0].root_entity, first);
+        assert!(events[0].state_id.is_none());
     }
 }

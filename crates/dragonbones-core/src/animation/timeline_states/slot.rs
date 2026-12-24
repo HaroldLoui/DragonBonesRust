@@ -3,7 +3,7 @@
 //! D-4.35 (pending registration): official `SlotZIndexTimelineState` keeps
 //! `slot._zIndex` as a JS `number` and can accumulate fractional tween values
 //! (`TimelineState.ts:843/846`), while the stage-3 runtime type is `i32`.
-//! The truncation in [`blend`] is an intentional, documented divergence until
+//! The truncation in `blend` is an intentional, documented divergence until
 //! the runtime type is revisited (stage 6 review; no asset currently ships
 //! SlotZIndex data).
 

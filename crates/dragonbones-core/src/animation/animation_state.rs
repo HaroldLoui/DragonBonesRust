@@ -164,6 +164,7 @@ pub struct AnimationState {
     pub(crate) animation_timelines: Vec<TimelineInstance>,
     pub(crate) parent: Option<StateId>,
     pub(crate) id: Option<StateId>,
+    pub(crate) started: u64,
     pub(crate) armature: Option<ArmatureIdx>,
 }
 
@@ -211,6 +212,7 @@ impl Default for AnimationState {
             animation_timelines: Vec::new(),
             parent: None,
             id: None,
+            started: 0,
             armature: None,
         }
     }
@@ -482,14 +484,14 @@ impl AnimationState {
         runtime: &mut RuntimeCtx<'_>,
         cache_frame_rate: f64,
         blend_states: &mut BlendTable,
-    ) -> Vec<FadeEvent> {
+    ) {
         let fade_events = self.advance_time(passed_time, parent_weight_result);
         let event_active = self.parent.is_none() && self.action_enabled;
         if event_active {
             for event in &fade_events {
                 let event_type = event.event_type();
                 if context.proxy.has_db_event_listener(event_type) {
-                    context.buffer_lifecycle_event(runtime, event_type);
+                    context.buffer_lifecycle_event(runtime, self, event_type);
                 }
             }
         }
@@ -514,7 +516,7 @@ impl AnimationState {
 
         // Official ActionTimelineState runs before the zero-weight early return.
         if self.weight == 0.0 {
-            return Vec::new();
+            return;
         }
 
         let is_cache_enabled = self.fade_state == FadeState::Complete && cache_frame_rate > 0.0;
@@ -544,6 +546,17 @@ impl AnimationState {
         let mut update_timelines = true;
         let mut update_bone_timeline = true;
         if is_cache_enabled && let Some(action_timeline) = self.action_timeline.as_ref() {
+            if let Some(cache) = &mut context.frame_cache {
+                let terminal =
+                    self.play_times > 0 && self.current_play_times >= self.play_times - 1;
+                cache.select_pass(&self.animation_name, terminal);
+                if cache.switched {
+                    *context.cache_frame_index = -1;
+                    cache
+                        .rows
+                        .bind(context.armature_data, context.bones, context.slots);
+                }
+            }
             let cache_frame_index =
                 (action_timeline.base.current_time * cache_frame_rate).floor() as i32;
             if *context.cache_frame_index == cache_frame_index {
@@ -554,7 +567,8 @@ impl AnimationState {
                 // written their offsets. An out-of-range sample stays uncached.
                 if let Some(&hit) = context
                     .frame_cache
-                    .and_then(|cache| cache.cached_frames.get(cache_frame_index as usize))
+                    .as_ref()
+                    .and_then(|cache| cache.rows.cached_frames.get(cache_frame_index as usize))
                 {
                     *context.cache_frame_index = cache_frame_index;
                     update_bone_timeline = !hit;
@@ -583,7 +597,6 @@ impl AnimationState {
         }
 
         self.finish_advance();
-        Vec::new()
     }
 
     /// Performs the fade-complete cleanup at the tail of the state update,
@@ -694,6 +707,36 @@ impl AnimationState {
             .map_or(self.current_play_times, |timeline| {
                 timeline.base.current_play_times
             })
+    }
+
+    /// Changes the current clip's loop policy without restarting its playhead.
+    /// Use the source retained by the state even if the player has since
+    /// replaced the definition with another clip of the same name.
+    pub(crate) fn set_play_times(&mut self, requested: i32) -> bool {
+        let Some(clip) = self
+            .action_timeline
+            .as_ref()
+            .and_then(|t| t.source.animation_data())
+        else {
+            return false;
+        };
+        let count = clip.resolved_play_times(requested);
+        if self.play_times == count {
+            return false;
+        }
+        self.play_times = count;
+        // The last key may now tween to the first key, or vice versa.
+        // Re-evaluate value axes, leaving the action cursor intact so frame
+        // events aren't replayed on a zero-time update.
+        for group in TIMELINE_GROUP_UPDATE_ORDER {
+            for axis in self.timeline_group_mut(group) {
+                if axis.base.frame_count > 1 {
+                    axis.base.frame_index = -1;
+                    axis.base.current_time = -1.0;
+                }
+            }
+        }
+        true
     }
 
     pub fn set_weight(&mut self, weight: f64) {

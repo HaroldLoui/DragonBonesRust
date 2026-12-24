@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1920" height="1080" viewBox="0 0 960 540">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#161734"/><stop offset=".35" stop-color="#42437d"/>
+      <stop offset=".68" stop-color="#ac5888"/><stop offset="1" stop-color="#f3977c"/>
+    </linearGradient>
+    <linearGradient id="mount" x2="0" y2="1">
+      <stop stop-color="#483f76"/><stop offset="1" stop-color="#212042"/>
+    </linearGradient>
+    <linearGradient id="steel" x2="0" y2="1">
+      <stop stop-color="#39385f"/><stop offset=".7" stop-color="#191835"/><stop offset="1" stop-color="#10162e"/>
+    </linearGradient>
+    <radialGradient id="dawn">
+      <stop stop-color="#fee096" stop-opacity=".63"/><stop offset="1" stop-color="#ffc889" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="stripes" width="14" height="9" patternUnits="userSpaceOnUse" patternTransform="skewX(-32)">
+      <rect x="4" width="6" height="10" fill="#c48c70"/>
+    </pattern>
+    <pattern id="lights" width="24" height="26" patternUnits="userSpaceOnUse">
+      <path stroke="#ffb696" stroke-width="2" d="M4 10h5m2 0h2M7 16h4"/>
+      <path stroke="#9c83c2" stroke-width="1.6" d="M15 17h4M2 22h4"/>
+    </pattern>
+    <g id="mast" stroke="#282342" fill="#282342">
+      <path d="M-4 0L-14 260H14L4 0Z"/>
+      <path fill="none" stroke-width="2" d="M0 0v-52M-11 -5v-20M-16 0H16M-14 27L0 50L14 27M0 115l-26 40M0 115l26 40"/>
+      <rect x="-9" y="-5" width="18" height="12" rx="2"/>
+      <path d="M-13 12h26v15h-26Z"/>
+      <path stroke="#fab397" stroke-width="2" d="M-9 16h6m2 0h2M-8 21h3"/>
+      <circle cy="-52" r="9" fill="#ff947a" opacity=".22" stroke="none"/>
+      <circle cy="-52" r="2.5" fill="#ffdaa4" stroke="none"/>
+    </g>
+    <g id="star"><path d="M0 -4L1 -1L4 0L1 1L0 4L-1 1L-4 0L-1 -1Z" fill="#ffe9c9"/></g>
+    <g id="deck">
+      <path d="M1 4V18L16 32H277L295 18V4Z" fill="url(#steel)" stroke="#151837" stroke-width="2"/>
+      <rect width="296" height="8" fill="#4c7b90" rx="2"/>
+      <path d="M2 1H294" stroke="#85f7df" stroke-width="3"/>
+      <path d="M3 5H293" stroke="#33b3b1" stroke-width="1.5"/>
+      <path d="M19 16h252M25 24h245" stroke="#303058" stroke-width="2"/>
+      <path d="M30 16h22m8 0h4m172 0h26" stroke="#83d3d1" stroke-width="2"/>
+      <rect x="120" y="13" width="55" height="9" fill="url(#stripes)"/>
+      <path d="M0 0h12v8H0Zm284 0h12v8h-12Z" fill="#ffe6a6"/>
+    </g>
+    <g id="grille">
+      <path d="M0 0h106l-16 27H16Z" fill="#111631" stroke="#494362" stroke-width="2"/>
+      <path d="M9 5h88M14 10h78M17 15h72M20 20h66" stroke="#312d50" stroke-width="2"/>
+      <path d="M38 6h30" stroke="#e29e73" stroke-width="2"/>
+    </g>
+  </defs>
+  <rect width="960" height="540" fill="url(#sky)"/>
+  <circle cx="280" cy="209" r="221" fill="url(#dawn)"/>
+  <g fill="#eedff8">
+    <circle cx="78" cy="139" r="1"/><circle cx="104" cy="90" r="1.4"/><circle cx="195" cy="121" r=".9"/>
+    <circle cx="361" cy="92" r="1.2"/><circle cx="436" cy="65" r=".9"/><circle cx="375" cy="177" r=".9"/>
+    <circle cx="643" cy="84" r="1.3"/><circle cx="609" cy="120" r=".9"/><circle cx="742" cy="97" r="1"/>
+    <circle cx="842" cy="70" r="1.2"/><circle cx="940" cy="119" r="1"/><circle cx="568" cy="73" r="1"/>
+  </g>
+  <use xlink:href="#star" x="44" y="185"/><use xlink:href="#star" x="387" y="119"/>
+  <use xlink:href="#star" x="213" y="71"/><use xlink:href="#star" x="698" y="63"/>
+  <use xlink:href="#star" x="817" y="123"/><use xlink:href="#star" x="485" y="156"/>
+  <g stroke="#ffe0aa" stroke-opacity=".2" transform="translate(278 176)">
+    <circle r="86" fill="none"/><circle r="99" stroke-dasharray="1 9" fill="none"/>
+    <circle r="63" fill="#ffe6ab"/>
+    <path d="M-61 23h122M-58 32h116M-53 41h106M-47 50h94" stroke="#e49188" stroke-opacity=".6" stroke-width="3"/>
+  </g>
+  <g fill="#fec59d" opacity=".37">
+    <path d="M0 202L106 195H218L247 202ZM148 234L308 225H379L416 234ZM331 203L456 196H474L552 203Z"/>
+    <path d="M585 143L650 138H703L741 143ZM124 158L194 154H221L256 158Z"/>
+  </g>
+  <path d="M0 317L88 209L121 232L162 218L290 294L406 217L461 233L566 150L667 248L713 222L852 261L934 202L960 209V480H0Z" fill="#765582"/>
+  <path d="M0 290L69 267L188 296L302 238L434 310L529 262L598 267L771 171L830 246L901 236L960 255V480H0Z" fill="url(#mount)"/>
+  <g fill="#312c56">
+    <path d="M0 275h55v38h59v20h50v45h52v-32h97v-20h28v-27h22v22h38v18h30v-43h80v-20h57v23h50v-76h53v92h56v-47h74v65h54v-36h49v-20h16v203H0Z"/>
+    <path d="M410 340v-81h17v81m46 0v-88h19v88M712 312v-89h16v89m30 0v-72h29v72"/>
+  </g>
+  <path d="M0 313h56v30h46v20h73v15h53v-15h177v-5h60v-40h55v-6h140v45h115v-41h71v49h93v-57h21v130H0Z" fill="url(#lights)" opacity=".35"/>
+  <g fill="none" stroke="#292443" stroke-width="2">
+    <path d="M-30 125Q164 341 413 277T912 242L988 178"/>
+    <path d="M-30 125Q120 341 413 277T912 242L988 187" opacity=".5"/>
+  </g>
+  <use xlink:href="#mast" transform="translate(16 170) scale(1.3)"/>
+  <use xlink:href="#mast" transform="translate(413 275) scale(.75)"/>
+  <use xlink:href="#mast" transform="translate(913 244)"/>
+  <path d="M0 376L49 350L67 386L176 405L226 372L289 399L322 371L429 392L465 381L552 392L601 361L679 365L733 338L828 391L908 362L960 350V474H0Z" fill="#212041"/>
+  <g fill="none" stroke="#1b1b39">
+    <path d="M72 436V403H303M234 436V405M669 436V393H946M828 393V436" stroke-width="4"/>
+    <path d="M74 418H303M673 407H949" stroke-width="2"/>
+  </g>
+  <use xlink:href="#deck" transform="translate(165 328) scale(1.27365 1)"/>
+  <use xlink:href="#deck" transform="translate(525 220)"/>
+  <rect y="436" width="960" height="105" fill="url(#steel)"/>
+  <rect y="436" width="960" height="8" fill="#345271"/>
+  <path stroke="#ffe0a1" stroke-width="3" d="M0 436H960"/>
+  <path stroke="#c78b76" stroke-width="2" d="M0 440H960"/>
+  <path stroke="#5c547b" stroke-width="2" stroke-dasharray="42 6 6 6" d="M0 450H960"/>
+  <g transform="translate(7 456)">
+    <use xlink:href="#grille"/><use xlink:href="#grille" x="120"/><use xlink:href="#grille" x="240"/><use xlink:href="#grille" x="360"/>
+    <use xlink:href="#grille" x="480"/><use xlink:href="#grille" x="600"/><use xlink:href="#grille" x="720"/><use xlink:href="#grille" x="840"/>
+  </g>
+  <rect x="0" y="492" width="960" height="48" fill="#10132a"/>
+  <path d="M0 492H960" stroke="#504369"/>
+</svg>

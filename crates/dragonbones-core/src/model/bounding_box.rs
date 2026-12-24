@@ -79,11 +79,14 @@ impl BoundingBoxData {
                 y: min_y,
                 vertices,
             } => {
+                if vertices.len() < 6 || !vertices.len().is_multiple_of(2) {
+                    return false;
+                }
                 if x < *min_x || x > self.width || y < *min_y || y > self.height {
                     return false;
                 }
                 let mut is_in_side = false;
-                let mut previous = vertices.len().wrapping_sub(2);
+                let mut previous = vertices.len() - 2;
                 let mut index = 0;
                 while index < vertices.len() {
                     let y_a = vertices[previous + 1];
@@ -150,6 +153,9 @@ impl BoundingBoxData {
                 normal_radians,
             ),
             BoundingBoxKind::Polygon { x, y, vertices } => {
+                if vertices.len() < 6 || !vertices.len().is_multiple_of(2) {
+                    return 0;
+                }
                 if rectangle_intersects_segment(
                     x_a,
                     y_a,

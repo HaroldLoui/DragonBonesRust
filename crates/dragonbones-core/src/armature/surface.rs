@@ -15,7 +15,7 @@
 //!   (b) `_matrixCahce` Left 分支（:194）最大 double 下标 `14*(sx*sy+sx+3sy)-1`
 //!   在 `sy > sx` 时超 init 长度（:462 的 `14*(sx*sy+2sx+2sy)`，差 `14*(sy-sx)`；
 //!   JS 自动扩容、功能正确，Rust 直接 panic）→ 按
-//!   `max(Left 上界, TS 长度)` 扩容（推导见 [`SurfaceState::init`]）。
+//!   `max(Left 上界, TS 长度)` 扩容（推导见 `SurfaceState::init`）。
 //! - 静态 help 对象（`Surface._helpMatrix/_helpTransform/_helpPoint`，:186 等）→
 //!   局部临时值（transform_object.rs 模块文档的偏差决策，行为恒等：调用点局部独占）。
 //! - `matrix_cahce` 元素为 `Cell<f64>`：契约方法 [`Bone::get_global_transform_matrix`]
@@ -67,7 +67,7 @@ pub struct SurfaceState {
     pub hull_cache: Vec<f64>,
     /// 对齐 `_matrixCahce`（Surface.ts:47，原文拼写 Cahce）——每条 7 个 double：
     /// `[flag, a, b, c, d, tx, ty]`（Inside/Outside 同布局，:45 注释）；
-    /// 分配长度按 §3.7(b) 上界扩容（见 [`SurfaceState::init`]）。
+    /// 分配长度按 §3.7(b) 上界扩容（见 `SurfaceState::init`）。
     pub matrix_cahce: Vec<Cell<f64>>,
 }
 
