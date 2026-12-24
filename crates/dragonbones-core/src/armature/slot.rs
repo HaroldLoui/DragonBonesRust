@@ -615,10 +615,10 @@ impl Slot {
         self.adapter.add_display(); // :673 `_addDisplay`
     }
 
-    /// 构造 + [`Slot::init`]（任务 7 装配面）：`let slot = Slot::new(…); armature.slots.push(slot);`
+    /// 构造 + [`Slot::init`]（装配入口）：`let slot = Slot::new(…); armature.slots.push(slot);`
     ///
-    /// TS 走“池借出（`_onClear`）→ `init`”，Rust 无池 → `Default` 后 `init`
-    ///（`Armature::new` 同法，`model_mapping.md` §4 池语义偏差）。参数含义见
+    /// TS 走“池借出（`_onClear`）→ `init`”，Rust 无对象池 → `Default` 后 `init`
+    ///（`Armature::new` 同法）。参数含义见
     /// [`Slot::init`]；`idx` 依 init 语义按 `armature.slots.len()` 预置，
     /// **调用方随后 push**。
     #[must_use]
@@ -1863,7 +1863,7 @@ impl Slot {
 
         // Rust 侧复位（无对应 TS 行）：`_slotData/_armature = null` 的缓存字段语义——
         // `armature_name` 清空后 `armature_data()` 不可达（等价 TS 空引用解引用）；
-        // `data: Arc` 保活（Rust 无 null，见 model_mapping §4 数据销毁语义偏差）。
+        // `data: Arc` 保活（Rust 无 null，数据活到最后一个引用释放，不复刻 TS 置 null 的销毁语义）。
         self.armature_name.clear();
         self.texture_atlas_scale = 1.0;
     }

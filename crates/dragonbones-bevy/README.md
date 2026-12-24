@@ -296,9 +296,8 @@ sharing and clean-pose skipping have their own switches below.
 
 ## Rendering details
 
-The adapter uses the [B2 design](../../docs/design/bevy_skew_transform.md).
 Core computes slot matrices, including inheritance, constraints and Surface
-sampling. Bevy receives these matrices as `GlobalTransform` after transform
+sampling. The adapter writes them directly into Bevy's `GlobalTransform`, after transform
 propagation and before visibility checks. Image slots support pivots, trimming
 and rotated regions. A rotated region swaps the stored content dimensions
 and maps UVs to `(1 - v, u)` for images and meshes. Non-skinned meshes use
@@ -451,9 +450,8 @@ cargo bench -p dragonbones-bevy
 Building, detaching or disposing an adapter-owned armature directly through
 the factory can bypass ECS ownership and resource cleanup. Use command
 messages, read-only queries and root despawn for normal gameplay. Public
-message/config fields and action variants have changed since `fbc0e90`.
-See the [migration notes](../../docs/design/bevy_public_api_review.md#migration)
-for struct literals, enum matches and loop semantics.
+message/config fields and action variants may grow between releases; prefer
+constructors and wildcard arms over exhaustive struct literals or matches.
 
 ## Not yet implemented
 

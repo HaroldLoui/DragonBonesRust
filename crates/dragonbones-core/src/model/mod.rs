@@ -1,7 +1,7 @@
 //! 数据模型层，逐文件对齐 `model/*.ts`（11 个文件 → 11 个模块）。
 //!
-//! 反向/横向引用按 `docs/model_mapping.md` 的 D-1.1 表替换为
-//! “根共享（`Arc<RootInfo>`）/ 名字 / 直接拥有”，不使用 `Rc<RefCell>`。
+//! 反向/横向引用采用“根共享（`Arc<RootInfo>`）/ 名字 / 直接拥有”三种方式替换，
+//! 不使用 `Rc<RefCell>`。
 
 pub mod animation_config;
 pub mod animation_data;

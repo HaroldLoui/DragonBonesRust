@@ -11,8 +11,7 @@
 //!
 //! These tests install the real `TransformPlugin`, so propagation actually runs,
 //! and assert the resulting world matrices. They are the regression guard for
-//! the version-sensitive `GlobalTransform` direct-write assumption described in
-//! `docs/optimization-roadmap.md` §1.6.
+//! the version-sensitive `GlobalTransform` direct-write assumption.
 //!
 //! The tests run headless (no renderer, no visibility plugins): the schedule
 //! ordering is what is under test, not rasterization.

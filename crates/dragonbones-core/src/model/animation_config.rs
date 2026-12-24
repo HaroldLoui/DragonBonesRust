@@ -5,7 +5,7 @@ use crate::core::enums::{AnimationFadeOutMode, TweenType};
 /// - 动画配置（`AnimationConfig.ts`）。
 ///
 /// [`Default`] 严格照 `AnimationConfig._onClear` 逐行翻译（含 `time_scale = -100.0`
-/// 等反直觉默认值，见 `docs/guide/01-stage1.md` F1.4）。
+/// 等反直觉默认值）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnimationConfig {
     pub pause_fade_out: bool,

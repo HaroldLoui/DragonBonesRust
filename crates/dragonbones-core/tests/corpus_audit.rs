@@ -1,4 +1,4 @@
-//! Core 真实素材压测（docs/optimization-roadmap.md 之外的「方案 A」）。
+//! Core 真实素材压测：解析、装配、动画推进与 JS 对拍的真实语料审计。
 //!
 //! 默认 `#[ignore]`，因为语料放在 gitignored 的 `_research/` 下、且依赖 Node 与
 //! `DragonBonesJS/` 子模块做 JS 对拍。用法：

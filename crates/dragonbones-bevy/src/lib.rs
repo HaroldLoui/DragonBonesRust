@@ -1,8 +1,7 @@
 //! Bevy adapter for `dragonbones-core`.
 //!
-//! This crate follows the "B2" path from
-//! `docs/design/bevy_skew_transform.md`: core computes each slot's
-//! `global_transform_matrix`; the adapter writes that affine matrix directly
+//! Core computes each slot's `global_transform_matrix`; the adapter writes that
+//! affine matrix directly
 //! into Bevy's `GlobalTransform` in `PostUpdate`, after Bevy's transform
 //! propagation and before visibility/rendering consume it. No vertex baking is
 //! needed for the transform itself, and skew is preserved exactly.

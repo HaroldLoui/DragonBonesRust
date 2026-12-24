@@ -5,8 +5,7 @@
 //! `bone.global.x`、`self.origin = Some(…)` 等访问与 TS 逐行同形。
 //!
 //! 静态 help 对象 `_helpMatrix/_helpTransform/_helpPoint`（TS:37-39）**不复刻**——
-//! 调用点均为局部临时值，避免 `thread_local` 样板（纯实现细节，记
-//! `docs/model_mapping.md` §4 偏差）。
+//! 调用点均为局部临时值，避免 `thread_local` 样板（纯实现细节，行为等价）。
 
 use crate::armature::ArmatureIdx;
 use crate::geom::{Matrix, Transform};

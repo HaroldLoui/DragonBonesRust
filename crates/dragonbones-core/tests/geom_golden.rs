@@ -146,8 +146,8 @@ fn geom_from_matrix_matches_js() {
         t.from_matrix(&matrix_from(&case["m"]));
         let got = transform_to_arr(&t);
         let want = f64s(&case["expect"]);
-        // 退化矩阵（行列式 0）官方 TS 产 NaN；本库有意改为确定性回退（有限值），
-        // 见 docs/model_mapping.md D-6.18。NaN 哨兵位只要求 Rust 侧有限。
+        // 退化矩阵（行列式 0）官方 TS 产 NaN；本库有意改为确定性回退（有限值）。
+        // NaN 哨兵位只要求 Rust 侧有限。
         for (k, (g, w)) in got.iter().zip(&want).enumerate() {
             if w.is_nan() {
                 assert!(

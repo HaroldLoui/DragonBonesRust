@@ -16,7 +16,7 @@ pub const DATA_VERSION_5_0: &str = "5.0";
 pub const DATA_VERSION_5_5: &str = "5.5";
 pub const DATA_VERSION_5_6: &str = "5.6";
 
-/// 被接受的版本集合（`2.3`/`3.0` 不在内，见 `docs/guide/02-stage2.md` F2.1）。
+/// 被接受的版本集合（`2.3`/`3.0` 不在内，仅接受下列五个版本）。
 pub const DATA_VERSIONS: [&str; 5] = [
     DATA_VERSION_4_0,
     DATA_VERSION_4_5,

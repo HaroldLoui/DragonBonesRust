@@ -978,20 +978,20 @@ impl BaseFactory {
     // arena（D-3.1 / D-3.2）
     // ------------------------------------------------------------------
 
-    /// 空位分配（D-3.1 池语义的 arena 版 + D-3.2 子>父不变量）。
+    /// 空位分配（arena 版的池语义 + 子>父不变量）。
     ///
     /// 规则：在 `free` 里挑**第一个 `> min_exclusive`** 的空位（取出时保持其余元素顺序），
     /// 没有则 `push` 新号。
     ///
-    /// **不变量（D-3.2）**：子骨架必须分配到**大于父骨架 idx** 的槽位——父骨架先于子骨架
+    /// **不变量**：子骨架必须分配到**大于父骨架 idx** 的槽位——父骨架先于子骨架
     /// build（子 build 发生在父的 `_buildSlots` 内），`min_exclusive = 父 idx` 保证
     /// arena 序里父 < 子；alpha 传播 / inheritTimeScale 等跨骨架索引依赖该序
-    /// （`docs/guide/03-stage3.md` D-3.2，`RuntimeCtx` 访问契约）。
+    ///（`RuntimeCtx` 访问契约）。
     ///
     /// 顶层 build 传 `min_exclusive = u32::MAX`（`build_armature`）作为**无约束哨兵**：
     /// 视作"任意空位皆可"→ 复用 `free` 栈的第一个空位，栈空才 push 新号——
-    /// 对齐指南 D-3.1 "build → 优先 pop 空位"的池语义（JS `borrowObject(Armature)`
-    /// 同样优先复用；顶层骨架无父序约束，复用旧号不破坏子>父不变量）。
+    /// 优先复用空位，对齐 JS `borrowObject(Armature)` 的池语义（顶层骨架无父序约束，
+    /// 复用旧号不破坏子>父不变量）。
     pub fn alloc_armature_slot(&mut self, min_exclusive: u32) -> ArmatureIdx {
         let position = if min_exclusive == u32::MAX {
             // 顶层：无序约束 → 任意空位（保持 free 内部顺序，确定性）
@@ -2101,8 +2101,8 @@ impl BaseFactory {
     /// ——**直接驱动单骨架 = TS `armature.advanceTime(0)`**（build 收尾 BaseFactory.ts:713
     /// 同款）：消费脏标记 / 槽排序 / 静姿态收敛。全局 [`Self::advance_time`] 不是
     /// “全局 no-op”：WorldClock 内层在缩放后 0 早退（**成员不推进**），但外层
-    /// objects flush 与 events 快照替换两段仍执行（04-stage4.md:175,198；
-    /// WorldClock.ts:114 只负责 clock 内层）。要“跑一遍骨架更新”就调本方法。
+    /// objects flush 与 events 快照替换两段仍执行（WorldClock.ts:114 只负责
+    /// clock 内层）。要“跑一遍骨架更新”就调本方法。
     pub fn advance_one(&mut self, idx: ArmatureIdx, passed_time: f64) {
         let Some(slot) = self.armatures.get_mut(idx.index()) else {
             return; // 越界：防御跳过（alloc 保证不存在）

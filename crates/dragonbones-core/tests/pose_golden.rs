@@ -1,25 +1,23 @@
-//! 阶段 3 静姿态黄金差分测试（对应 **P0-6 / P0-7 / M3**，即 `docs/guide/03-stage3.md`
-//! 验收清单第 1-5 条；清单第 6 条「阶段 0-2 全量回归」由既有 `ir_golden` /
-//! `geom_golden` / `golden_*` 测试承担）。
+//! 静姿态黄金差分测试：对每个素材断言静态姿态与 JS 参考（`tools/posedump.mjs`）
+//! 逐项一致；其余环节的黄金数据由 `ir_golden` / `geom_golden` / `golden_*` 测试守护。
 //!
 //! 流程镜像 `tools/posedump.mjs`：parse ske/tex → `build_armature`
-//! （内部已 `invalid_update(null,true)` + `advanceTime(0.0)`，F3.11）→
+//! （内部已 `invalid_update(null,true)` + `advanceTime(0.0)`）→
 //! `factory.advance_time(0.0)`（posedump 步骤 4 的第二遍全局 advance——官方
 //! `WorldClock.advanceTime(0)` 在 WorldClock.ts:114-116 早退，此处是**镜像调用 +
 //! 再验一次 no-op**，真正的收敛点是 build 内的 `advance_one(idx, 0.0)`）→ dump 比对。
 //!
 //! 逐素材断言：
 //! 1. **骨骼 13 元**（顺序 = posedump：`x, y, rotation, scaleX, scaleY, skew,
-//!    a, b, c, d, tx, ty, globalAlpha`）逐元素 == 黄金（验收清单 1）；
+//!    a, b, c, d, tx, ty, globalAlpha`）逐元素 == 黄金；
 //! 2. **插槽 15 元**（`displayIndex, visible, zOrder, zIndex, rM, gM, bM, aM,
-//!    rO, gO, bO, aO, gx, gy, globalAlpha`）前 4 元整数**全等**、后 11 元同容差
-//!    （验收清单 2）；
+//!    rO, gO, bO, aO, gx, gy, globalAlpha`）前 4 元整数**全等**、后 11 元同容差；
 //! 3. **名序**：`meta.boneNames` == `get_bones()` 名序、`meta.slotNames` ==
-//!    `get_slots()` 名序（全等，**F3.10 排序锚点**，验收清单 3）；
+//!    `get_slots()` 名序（全等，排序锚点）；
 //! 4. **frameRate**：`meta.frameRate` == `armature_data().frame_rate`（全等或 1e-12）；
 //! 5. **geometry**：黄金 `geometry` 每槽 → 运行时同名槽当前显示帧的
 //!    `vertex_count()/triangle_count()` 全等；**反向**：运行时有几何而黄金没有 →
-//!    失败（完整性，验收清单 5，含 Surface_P1_4 的 mesh 槽）。
+//!    失败（完整性，含 Surface_P1_4 的 mesh 槽）。
 //!
 //! 统一容差 `|got - want| <= 1e-9 * (1.0 + |want|)`（**不放宽**到 1e-6）；
 //! 黄金 `null`（posedump `fin()` 的 NaN 哨兵）与运行时 NaN 双方视为相等。

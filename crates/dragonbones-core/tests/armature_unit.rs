@@ -1,9 +1,8 @@
-//! 阶段 3 armature 层单元/集成测试（对应 `docs/guide/03-stage3.md` 验收：
-//! **子骨架接线 F3.9 / D-3.2、槽排序稳定性 R5 / F3.10、`invalid_update` 传播
-//! （指南 3.3 转述勘误）、`displayIndex == -1` 提前返回（坑 10）**）。
+//! armature 层单元/集成测试：子骨架接线、槽排序稳定性、`invalid_update` 传播、
+//! `displayIndex == -1` 提前返回。
 //!
-//! 以 `Dragon` 素材（19 骨 18 槽）为主。子骨架在 8 个素材里均无覆盖
-//! （F3.9 golden 无此数据），故用「parse 后改数据 + 注入子骨架显示」构造。
+//! 以 `Dragon` 素材（19 骨 18 槽）为主。子骨架在 8 个素材的黄金数据里均无覆盖，
+//! 故用「parse 后改数据 + 注入子骨架显示」构造。
 //!
 //! 断言信息全中文带上下文；`#[test]` 各对应一条验收点（另含修复回归：
 //! S1 内嵌 textureAtlas 无条件捕获、S4.5 `advance_time(0.0)` no-op）。
@@ -766,7 +765,7 @@ fn display_index_negative_returns_early_in_slot_update() {
 
 /// S4.5 回归：`BaseFactory::advance_time(0.0)` 对齐 `WorldClock.advanceTime(0.0)`
 /// **clock 内层**早退（WorldClock.ts:114-116）：挂钟成员不被推进；但外层
-/// objects/events 两段仍执行（04-stage4.md §1.6：0 早退已下移到 clock 层）。
+/// objects/events 两段仍执行。
 /// `advance_one(idx, 0.0)` 才是"跑一遍更新/排序"（= TS 单骨架 `armature.advanceTime(0)`，
 /// build 收尾 BaseFactory.ts:713 同款）。
 #[test]

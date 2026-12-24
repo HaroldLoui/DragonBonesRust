@@ -165,8 +165,7 @@ impl Armature {
     /// Armature.ts:274-291：写 data/proxy/display、`proxy.dbInit(this)`、
     /// `animation.init(this)`）。
     ///
-    /// Rust 无池：构造即初始化（`_armatureData !== null` 幂等 guard 不再需要，
-    /// 记 `model_mapping.md` §4 池语义偏差）。
+    /// Rust 无对象池：构造即初始化（`_armatureData !== null` 幂等 guard 不再需要）。
     #[must_use]
     pub fn new(
         idx: ArmatureIdx,
@@ -226,7 +225,7 @@ impl Armature {
     /// # Panics
     /// `build` 后 `armature_name` 必存在于 `data.armatures`；不存在说明装配时
     /// 数据被换（对应 TS `_armatureData === null` 的已 dispose 警告分支，
-    /// Rust 持 `Arc` 不可达，见 `model_mapping.md` §4 偏差）。
+    /// Rust 持 `Arc` 保活数据，该分支不可达）。
     #[must_use]
     pub fn armature_data(&self) -> &ArmatureData {
         self.data
@@ -251,7 +250,8 @@ impl Armature {
     ///
     /// 单个宿主动画淡入完成、权重为 1、无遮罩、非叠加、重置默认姿势且允许
     /// 控制显示时才使用完整姿势缓存。其他状态按实际时间求值，帧号为 `-1`。
-    /// 与 DragonBonesJS 的兼容性差异见 `docs/model_mapping.md` D-6.20。
+    /// 这里有意偏离 DragonBonesJS：官方开启缓存后直接复用帧表，而 Rust 仅在
+    /// 上述条件全部满足时才命中完整姿势表，避免旧权重或旧遮罩下复用过期矩阵。
     #[must_use]
     pub fn cache_frame_rate(&self) -> f64 {
         self.runtime_cache_frame_rate
@@ -480,12 +480,11 @@ impl Armature {
     /// bones（:343-345）→ slots（:347-349）→ actions（:352-383）→ 解锁 + `dbUpdate`（:385-386）。
     ///
     /// 与 TS 的已记偏差：
-    /// - `:302/:306` 两个 warn-return 不可达——Rust 持 `Arc<DragonBonesData>`，
-    ///   `_armatureData === null` / 数据被 factory.clear 的分支不存在
-    ///   （`model_mapping.md` §4 数据销毁语义偏差）→ 不复刻，直接继续。
-    /// - `:313` AnimationState 的 fade/playhead、Action/ZOrder 与 timeline cursor 在阶段 4
-    ///   接入；具体轴的 pose/value blend 由任务 6 实现。
-    /// - 阶段 4 的 Frame/Sound 与生命周期事件只缓冲到 RuntimeCtx；阶段 5 已由
+    /// - `:302/:306` 两个 warn-return 不可达——Rust 持 `Arc<DragonBonesData>` 保活数据，
+    ///   `_armatureData === null` / 数据被 factory clear 的分支不存在 → 不复刻，直接继续。
+    /// - `:313` AnimationState 的 fade/playhead、Action/ZOrder 与各 timeline 轴由
+    ///   `Animation::advance_time` 处理。
+    /// - Frame/Sound 与生命周期事件只缓冲到 RuntimeCtx，由
     ///   `BaseFactory::advance_time` 在 clock 之后派发（本函数不 dispatch、不可重入）。
     ///
     /// 借用方案：字段级解构（`let Self { … } = self`）后各段只碰拆出的字段；
@@ -818,8 +817,7 @@ impl Armature {
     ///
     /// 注：`Bone::invalid_update` **只置自身 `transform_dirty`**（Bone.ts:481-483，
     /// bone.rs 已核对）——不沿子骨传播；子骨靠 `Bone::update` 读父骨
-    /// `children_transform_dirty` 链在下一帧间接变脏（`docs/guide/03-stage3.md`
-    /// 3.3 转述的“沿子传播”与 TS 原文不符，以 TS 为准）。
+    /// `children_transform_dirty` 链在下一帧间接变脏。
     pub fn invalid_update(&mut self, bone_name: Option<&str>, update_slot: bool) {
         if let Some(bone_name) = bone_name.filter(|name| !name.is_empty()) {
             // :407 指名分支（`boneName !== null && length > 0`）
@@ -854,9 +852,9 @@ impl Armature {
     /// （D-3.1：`dispose = on_clear + free.push`，factory 的 `dispose_armature` 调用）。
     ///
     /// 副作用顺序照抄：先逐对象清理（:123-153），再字段复位（:155-180）。
-    /// 池语义偏差（D-3.1 / D-3.3，记 `model_mapping.md` §4）：
+    /// 池语义偏差（Rust 不复刻 TS 对象池，改用 arena + `Vec` 回收）：
     /// Bone/Slot 的 `returnToPool` → `on_clear()` 复位后 `Vec::clear`（随 arena
-    /// 回收 drop）；Constraint 现为 IK 真身（阶段 3 收口，F3.1 勘误）——`Vec::clear` +
+    /// 回收 drop）；Constraint 现为 IK 真身——`Vec::clear` +
     /// `Default` = 约束 `_onClear` 复位值（Constraint.ts:49-54/:84-91，constraint.rs
     /// `Default` 实现）；EventObject / Animation 的回池 → drop / `reset()`（见各行注释）。
     pub fn on_clear(&mut self) {

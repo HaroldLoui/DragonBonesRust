@@ -69,7 +69,7 @@ impl Transform {
         // 随后 `toMatrix` 会把 NaN 写回矩阵并污染整个全局变换。TS 在
         // 该数据下同样产生 NaN（`Math.atan(0 / 0)`）；本库选择确定性回退：
         // 保留矩阵的 a/b 列决定 rotation/scaleX，令 scaleY = 0、skew = 0，
-        // 保证 `toMatrix` 回写后矩阵有限。详见 docs/model_mapping.md 偏差表。
+        // 保证 `toMatrix` 回写后矩阵有限。
         if m.a * m.d - m.b * m.c == 0.0 {
             self.rotation = f64::atan2(m.b, m.a);
             self.scale_x = f64::hypot(m.a, m.b);

@@ -1,12 +1,12 @@
-//! 阶段 3：`armature/*.ts` 运行时层（TransformObject / Bone / Surface / Slot /
+//! `armature/*.ts` 运行时层（TransformObject / Bone / Surface / Slot /
 //! Armature / Constraint / IArmatureProxy）。
 //!
-//! 设计决策见 `docs/guide/03-stage3.md` D-3.1～D-3.4：
-//! - arena + newtype 索引（[`ArmatureIdx`] / [`BoneIdx`] / [`SlotIdx`]），禁 `Rc<RefCell>`（D3）；
-//! - 环引用（Armature ↔ Slot 子骨架回指）双方只存纯数值索引（D-3.2）；
-//! - 渲染契约拆成 trait（[`SlotRenderAdapter`] / [`ArmatureProxy`]），阶段 3 交 Null 实现（D-3.4）。
+//! 设计决策：
+//! - arena + newtype 索引（[`ArmatureIdx`] / [`BoneIdx`] / [`SlotIdx`]），禁 `Rc<RefCell>`；
+//! - 环引用（Armature ↔ Slot 子骨架回指）双方只存纯数值索引；
+//! - 渲染契约拆成 trait（[`SlotRenderAdapter`] / [`ArmatureProxy`]），默认交 Null 实现。
 //!
-//! **索引类型放本模块而非 `factory/base_factory.rs`**（指南 D-3.1 草图写在 factory）：
+//! **索引类型放本模块而非 `factory/base_factory.rs`**：
 //! `armature` 层自身（Slot/Armature/EventObject）都要用索引，放这里避免
 //! `armature → factory` 的反向依赖；`factory` 侧直接 `use crate::armature::*`。
 

@@ -13,12 +13,12 @@ use crate::model::user_data::UserData;
 
 /// 扁平 IR 数组集合（对应 TS `DragonBonesData` 的 8 组数组）。
 ///
-/// # 值精度（实测修正 requirements D1，见 `docs/model_mapping.md` §4.1）
+/// # 值精度（实测）
 ///
 /// JS 中**两条路径的运行时值精度相同**——JSON 路径 parse 收尾的 `_modifyArray()`
 /// （`ObjectDataParser.ts:2229+`）会把 `number[]` 重解释为 TypedArray：
 /// float 组 → `Float32Array`（f32 量化），int 组 → `Int16Array` / `Uint16Array`。
-/// 容器用 `f64` / `i32` 承载，但**阶段 2 必须在 [`DragonBonesData::finalize_root`]
+/// 容器用 `f64` / `i32` 承载，但**必须在 [`DragonBonesData::finalize_root`]
 /// 处模拟该量化**（`v as f32 as f64`、i16/u16 wrap、奇数长度补 0 对齐），
 /// 否则 IR 逐元素断言会输给 JS。
 ///

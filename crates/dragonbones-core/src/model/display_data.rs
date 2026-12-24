@@ -131,7 +131,7 @@ impl DisplayData {
         }
     }
 
-    /// 回填几何数据持有的共享根（解析收尾时调用，见 `docs/guide/01-stage1.md` 任务 5）。
+    /// 回填几何数据持有的共享根（解析收尾时调用）。
     pub(crate) fn set_root_info(&mut self, root: &Arc<RootInfo>) {
         match &mut self.kind {
             DisplayKind::Mesh { geometry, .. } | DisplayKind::Path { geometry, .. } => {

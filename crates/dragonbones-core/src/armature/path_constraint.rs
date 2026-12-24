@@ -1,8 +1,8 @@
 //! `armature/Constraint.ts` 的 `PathConstraint`（P1-2）。
 //!
-//! 本次落地覆盖 DragonBones Pro Path 的常见拓扑：path slot 的父骨与链骨父骨
-//! 都是 constraint root（合成夹具与典型路径骨架均如此）；其余拓扑返回/跳过并
-//! 在 `docs/model_mapping.md` D-6.5 登记。数值公式（顶点更新、Bézier 采样、
+//! 实现覆盖 DragonBones Pro Path 的常见拓扑：path slot 的父骨与链骨父骨
+//! 都是 constraint root（合成夹具与典型路径骨架均如此）；其余拓扑返回/跳过
+//! （与官方 TS 的已知差异）。数值公式（顶点更新、Bézier 采样、
 //! tangent/chain/chainScale、translate/rotate mix）逐行照 TS。
 
 use std::f64::consts::PI;

@@ -1,7 +1,7 @@
 //! 对齐 `parser/ObjectDataParser.ts`（2436 行）：JSON → 内部扁平 IR。
 //!
 //! 逐函数、逐分支镜像 TS 实现；所有 JS 数值语义经 [`crate::parser::js_compat`]。
-//! 关键不变量见 `docs/guide/02-stage2.md` 与 `docs/model_mapping.md` §4.1。
+//! IR 量化规则见 [`crate::model::dragon_bones_data::DragonBonesData`] 的 `finalize_root`。
 
 use std::collections::HashMap;
 
@@ -521,7 +521,7 @@ impl ObjectDataParser {
         }
     }
 
-    /// 量化并产出 [`IrArrays`]（`docs/model_mapping.md` §4.1）。
+    /// 量化并产出 [`IrArrays`]（含 f32/i16/u16 量化与奇数长度补 0）。
     fn build_ir(&mut self) -> IrArrays {
         let int_array = self
             .int_array

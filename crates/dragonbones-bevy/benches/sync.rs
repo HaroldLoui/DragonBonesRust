@@ -14,8 +14,7 @@
 //!   `advance/{rig}` isolates the adapter's per-frame sync cost; comparing the
 //!   rigs shows whether the cost lives in skinned-mesh updates (Rooster_Ani has
 //!   weighted meshes) or in the per-slot transform write path (Dragon is mostly
-//!   image slots). This is the profile evidence behind
-//!   `docs/optimization-roadmap.md` §1.4 / §3.3.
+//!   image slots). This benchmark is the profiling evidence for that split.
 //!
 //! Run with:
 //!

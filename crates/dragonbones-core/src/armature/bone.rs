@@ -927,9 +927,9 @@ impl Bone {
 
     /// 对齐 `Bone.invalidUpdate()`（Bone.ts:481-483）——**只有一行** `_transformDirty = true`。
     ///
-    /// 注：`docs/guide/03-stage3.md` 3.3 转述的“并沿子传播”与原文不符——
-    /// 子骨传播靠 `update` :386/:410 读 `_parent._childrenTransformDirty`，
-    /// 而 `_childrenTransformDirty` 只在 `update` :419 置位（笔记 §2.7 已核对）。
+    /// 注意：它**不沿子骨传播**；子骨靠 `update` :386/:410 读
+    /// `_parent._childrenTransformDirty`，而 `_childrenTransformDirty` 只在
+    /// `update` :419 置位。
     pub fn invalid_update(&mut self) {
         self.transform_dirty = true; // :482
     }
