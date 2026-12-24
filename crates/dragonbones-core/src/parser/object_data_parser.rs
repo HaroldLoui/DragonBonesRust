@@ -146,11 +146,11 @@ pub struct ObjectDataParser {
     deform_weight: Option<WeightData>,
     deform_mesh_name: Option<String>,
 
-    raw_texture_atlases: Option<Vec<Value>>,
-    raw_texture_atlas_index: usize,
+    // Owned pages awaiting a null-input atlas call for the current asset.
+    raw_texture_atlases: std::vec::IntoIter<Value>,
 
     /// dbbin 模式：`Some` 时 `parse_array/parse_animation/parse_geometry` 走二进制分支。
-    binary: Option<BinaryArrays>,
+    binary: Option<Vec<u8>>,
 }
 
 impl Default for ObjectDataParser {
@@ -201,8 +201,7 @@ impl ObjectDataParser {
             deform_offset: 0,
             deform_weight: None,
             deform_mesh_name: None,
-            raw_texture_atlases: None,
-            raw_texture_atlas_index: 0,
+            raw_texture_atlases: Default::default(),
             binary: None,
         }
     }
@@ -304,6 +303,7 @@ impl ObjectDataParser {
 
     /// 对齐 `ObjectDataParser.parseDragonBonesData`（JSON 路径）。
     pub fn parse_dragon_bones_data(&mut self, raw: &Value, scale: f64) -> Option<DragonBonesData> {
+        self.raw_texture_atlases = Default::default();
         self.binary = None;
         self.parse_dragon_bones_data_impl(raw, scale)
     }
@@ -316,9 +316,18 @@ impl ObjectDataParser {
         bytes: &[u8],
         scale: f64,
     ) -> Option<DragonBonesData> {
+        self.raw_texture_atlases = Default::default();
+        // Keep one owner for each decoded array through parsing and into IR.
         let binary = BinaryArrays::decode(bytes)?;
-        let header = binary.header.clone();
-        self.binary = Some(binary);
+        let header = binary.header;
+        self.binary = Some(binary.payload);
+        self.int_array = binary.int_array;
+        self.float_array = binary.float_array;
+        self.frame_int_array = binary.frame_int_array;
+        self.frame_float_array = binary.frame_float_array;
+        self.frame_array = binary.frame_array;
+        self.timeline_array = binary.timeline_array;
+        self.color_array = binary.color_array;
         self.frame_indices.clear();
         self.parse_dragon_bones_data_impl(&header, scale)
     }
@@ -368,17 +377,17 @@ impl ObjectDataParser {
             if let Some(binary) = self.binary.take() {
                 // dbbin：数组已是最终 TypedArray 视图，不做 padding/量化。
                 let ir = IrArrays {
-                    int_array: binary.int_array,
-                    float_array: binary.float_array,
-                    frame_int_array: binary.frame_int_array,
-                    frame_float_array: binary.frame_float_array,
-                    frame_array: binary.frame_array,
-                    timeline_array: binary.timeline_array,
-                    color_array: binary.color_array,
+                    int_array: std::mem::take(&mut self.int_array),
+                    float_array: std::mem::take(&mut self.float_array),
+                    frame_int_array: std::mem::take(&mut self.frame_int_array),
+                    frame_float_array: std::mem::take(&mut self.frame_float_array),
+                    frame_array: std::mem::take(&mut self.frame_array),
+                    timeline_array: std::mem::take(&mut self.timeline_array),
+                    color_array: std::mem::take(&mut self.color_array),
                     frame_indices: std::mem::take(&mut self.frame_indices),
                 };
                 data.finalize_root(ir);
-                data.binary = Some(binary.payload);
+                data.binary = Some(binary);
             } else {
                 self.modify_array();
                 let ir = self.build_ir();
@@ -404,9 +413,12 @@ impl ObjectDataParser {
         // TS:2336-2338：返回前**无条件**捕获内嵌 `textureAtlas`（armature 键在否无关）。
         // 漏掉这条 → BaseFactory::parse_dragon_bones_data 的内嵌图集 while 循环
         // （BaseFactory.ts:357-366）首圈即 break，含内嵌图集的 ske 图集静默丢失。
-        if has_key(raw, TEXTURE_ATLAS) {
-            self.raw_texture_atlases = raw[TEXTURE_ATLAS].as_array().cloned();
-        }
+        self.raw_texture_atlases = raw
+            .get(TEXTURE_ATLAS)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter();
         out
     }
 
@@ -417,21 +429,22 @@ impl ObjectDataParser {
         texture_atlas_data: &mut TextureAtlasData,
         scale: f64,
     ) -> bool {
-        if raw.is_null() {
-            if let Some(list) = self.raw_texture_atlases.clone()
-                && self.raw_texture_atlas_index < list.len()
-            {
-                let item = list[self.raw_texture_atlas_index].clone();
-                self.raw_texture_atlas_index += 1;
-                let ok = self.parse_texture_atlas_data(&item, texture_atlas_data, scale);
-                if self.raw_texture_atlas_index >= list.len() {
-                    self.raw_texture_atlas_index = 0;
-                    self.raw_texture_atlases = None;
-                }
-                return ok;
+        let embedded;
+        let raw = if raw.is_null() {
+            embedded = self
+                .raw_texture_atlases
+                .by_ref()
+                .find(|page| !page.is_null());
+            if self.raw_texture_atlases.len() == 0 {
+                self.raw_texture_atlases = Default::default();
             }
-            return false;
-        }
+            let Some(page) = embedded.as_ref() else {
+                return false;
+            };
+            page
+        } else {
+            raw
+        };
 
         texture_atlas_data.width = get_number(raw, WIDTH, 0.0);
         texture_atlas_data.height = get_number(raw, HEIGHT, 0.0);
@@ -476,16 +489,8 @@ impl ObjectDataParser {
     }
 
     fn parse_array(&mut self) {
-        if let Some(binary) = self.binary.as_ref() {
-            // dbbin：数组直接来自 TypedArray，保留精确长度（不 padding）。
-            self.int_array.clone_from(&binary.int_array);
-            self.float_array.clone_from(&binary.float_array);
-            self.frame_int_array.clone_from(&binary.frame_int_array);
-            self.frame_float_array.clone_from(&binary.frame_float_array);
-            self.frame_array.clone_from(&binary.frame_array);
-            self.timeline_array.clone_from(&binary.timeline_array);
-            self.color_array.clone_from(&binary.color_array);
-            return;
+        if self.binary.is_some() {
+            return; // Already decoded, without JSON padding.
         }
         self.int_array.clear();
         self.float_array.clear();
@@ -1210,7 +1215,13 @@ impl ObjectDataParser {
         let mut height = 0.0;
         let mut vertices = Vec::new();
 
-        if let Some(raw_vertices) = raw.get(VERTICES).and_then(Value::as_array) {
+        // A malformed polygon has no usable area. Keep the bounding-box
+        // display so adapters can report it, without reading an unpaired y.
+        if let Some(raw_vertices) = raw
+            .get(VERTICES)
+            .and_then(Value::as_array)
+            .filter(|v| v.len() >= 6 && v.len().is_multiple_of(2))
+        {
             vertices.resize(raw_vertices.len(), 0.0);
             let mut i = 0;
             while i < raw_vertices.len() {
@@ -1241,7 +1252,7 @@ impl ObjectDataParser {
             width -= x;
             height -= y;
         } else {
-            log::warn!("Data error.\n Please reexport DragonBones Data to fixed the bug.");
+            log::warn!("A polygon bounding box needs at least three pairs of coordinates");
         }
 
         (BoundingBoxKind::Polygon { x, y, vertices }, width, height)
@@ -2451,12 +2462,8 @@ impl ObjectDataParser {
             frame_offset + binary_offset::frame::POSITION + 1,
             action_count as i32,
         );
-        for i in 0..action_count {
-            self.frameset(
-                frame_offset + binary_offset::frame::POSITION + 2 + i,
-                action_frame.actions[i],
-            );
-        }
+        let start = frame_offset + binary_offset::frame::POSITION + 2;
+        self.frame_array[start..start + action_count].copy_from_slice(&action_frame.actions);
 
         frame_offset as i32
     }

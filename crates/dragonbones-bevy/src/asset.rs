@@ -24,6 +24,18 @@ pub struct AtlasAsset {
     pub texture: Handle<Image>,
 }
 
+impl AtlasAsset {
+    pub(crate) fn page(&self) -> (Handle<Image>, UVec2) {
+        (
+            self.texture.clone(),
+            UVec2::new(
+                self.data.width.max(1.) as u32,
+                self.data.height.max(1.) as u32,
+            ),
+        )
+    }
+}
+
 /// Errors produced by the adapter's asset loaders.
 #[derive(Debug, thiserror::Error)]
 pub enum DragonBonesAssetError {

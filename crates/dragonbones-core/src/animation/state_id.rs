@@ -53,6 +53,11 @@ impl<T> StateArena<T> {
 
         let slot_id =
             u32::try_from(self.slots.len()).map_err(|_| StateArenaError::SlotExhausted)?;
+        // A single looping clip needs just one (large) AnimationState.
+        // Defer allocation until play and avoid the default four-slot growth.
+        if self.slots.is_empty() {
+            self.slots.reserve_exact(1);
+        }
         self.slots.push(StateSlot {
             generation: 0,
             value: Some(value),
@@ -88,32 +93,27 @@ impl<T> StateArena<T> {
             return None;
         }
 
-        let value = slot.value.take()?;
-        if let Some(next_generation) = slot.generation.checked_add(1) {
-            slot.generation = next_generation;
-            self.free.push(id.slot);
-        } else {
-            // Never wrap a generation: stale IDs must not become valid again.
-            slot.retired = true;
-        }
-        Some(value)
+        slot.take(id.slot, &mut self.free)
     }
 
-    pub(crate) fn clear(&mut self) -> Vec<T> {
-        let mut removed = Vec::new();
+    pub(crate) fn clear(&mut self) {
         for (index, slot) in self.slots.iter_mut().enumerate() {
-            let Some(value) = slot.value.take() else {
-                continue;
-            };
-            removed.push(value);
-            if let Some(next_generation) = slot.generation.checked_add(1) {
-                slot.generation = next_generation;
-                self.free.push(index as u32);
-            } else {
-                slot.retired = true;
-            }
+            slot.take(index as u32, &mut self.free);
         }
-        removed
+    }
+}
+
+impl<T> StateSlot<T> {
+    fn take(&mut self, index: u32, free: &mut Vec<u32>) -> Option<T> {
+        let value = self.value.take()?;
+        if let Some(next_generation) = self.generation.checked_add(1) {
+            self.generation = next_generation;
+            free.push(index);
+        } else {
+            // Never wrap a generation: stale IDs must not become valid again.
+            self.retired = true;
+        }
+        Some(value)
     }
 }
 
@@ -149,7 +149,7 @@ mod tests {
         let a = states.insert(1).expect("insert A");
         let b = states.insert(2).expect("insert B");
 
-        assert_eq!(states.clear(), vec![1, 2]);
+        states.clear();
         assert_eq!(states.get(a), None);
         assert_eq!(states.get(b), None);
         let reused = states.insert(3).expect("reuse cleared slot");

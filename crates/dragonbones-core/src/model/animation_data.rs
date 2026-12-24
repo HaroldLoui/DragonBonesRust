@@ -86,6 +86,18 @@ impl Default for AnimationData {
 }
 
 impl AnimationData {
+    /// Negative counts inherit the authored count. A clip without frames
+    /// can only play once, even if the caller requests an infinite loop.
+    pub(crate) fn resolved_play_times(&self, requested: i32) -> i32 {
+        if self.frame_count <= 0 {
+            1
+        } else if requested < 0 {
+            self.play_times
+        } else {
+            requested
+        }
+    }
+
     /// 对齐 `AnimationData.addBoneTimeline`。
     pub fn add_bone_timeline(&mut self, timeline_name: &str, timeline: TimelineData) {
         push_timeline(&mut self.bone_timelines, timeline_name, timeline);

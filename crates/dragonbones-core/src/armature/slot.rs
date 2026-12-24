@@ -542,6 +542,25 @@ impl Slot {
         mesh_display: DisplayHandle,
         adapter: Box<dyn SlotRenderAdapter>,
     ) {
+        self.init_resolved(
+            slot_data,
+            armature,
+            armature.get_bone(&slot_data.parent),
+            texture_atlas_scale,
+            (raw_display, mesh_display),
+            adapter,
+        );
+    }
+
+    pub(crate) fn init_resolved(
+        &mut self,
+        slot_data: &SlotData,
+        armature: &Armature,
+        slot_parent: Option<BoneIdx>,
+        texture_atlas_scale: f64,
+        (raw_display, mesh_display): (DisplayHandle, DisplayHandle),
+        adapter: Box<dyn SlotRenderAdapter>,
+    ) {
         // :640 幂等：`if (this._slotData !== null) return;`
         // 判定用 `slot_name`（`_slotData` 的缓存，D-3.3）而非 `base.armature`：
         // `on_clear` 复位 `base`（:262 super._onClear）**且** :319 `_slotData = null`
@@ -572,7 +591,6 @@ impl Slot {
 
         // :655-663
         self.base.armature = Some(armature.idx); // :655
-        let slot_parent = armature.get_bone(&slot_data.parent); // :656 按名字查父骨
         if let Some(slot_parent) = slot_parent {
             self.parent = slot_parent; // :659
         } else {
@@ -915,12 +933,20 @@ impl Slot {
             self.texture_data = frame.texture_data.clone(); // :402
         }
 
-        // :405-408 有 diff 才继续
-        if self.display_frame != prev_display_frame
+        // Replacing a skin can change only the origin while keeping the
+        // same frame index, geometry and texture.
+        let origin = raw_display_data
+            .as_ref()
+            .or(display_data.as_ref())
+            .map(|d| d.transform);
+        let content_changed = self.origin != origin
+            || self.display_frame != prev_display_frame
             || self.geometry_data != prev_geometry_data
-            || self.texture_data != prev_texture_data
-        {
-            self.content_revision = self.content_revision.wrapping_add(1); // Rust 侧簿记（D-6.14）
+            || self.texture_data != prev_texture_data;
+        // A dirty image can also change only its pivot or atlas scale.
+        // Re-evaluate these without making unchanged quads private.
+        if content_changed || (self.geometry_data.is_none() && self.texture_data.is_some()) {
+            let old_pivot = (self.pivot_x, self.pivot_y);
             // ---- pivot（:409-457）----
             // TS `this._geometryData === null && this._textureData !== null`（:410）
             if self.geometry_data.is_none()
@@ -1016,16 +1042,12 @@ impl Slot {
                 self.pivot_y = 0.0; // :456
             }
 
-            // ---- original transform（:459-468）----
-            if let Some(raw) = &raw_display_data {
-                // :460 // Compatible.（优先 raw！）
-                self.origin = Some(raw.transform); // :461（F3.3 值拷贝，data 只读）
-            } else if let Some(display) = &display_data {
-                // :463 // Compatible.
-                self.origin = Some(display.transform); // :464
+            if content_changed || old_pivot != (self.pivot_x, self.pivot_y) {
+                self.content_revision = self.content_revision.wrapping_add(1);
             } else {
-                self.origin = None; // :467
+                return;
             }
+            self.origin = origin; // :459-468 raw display takes precedence.
 
             // TODO remove slot offset.（TS:470 原注释保留）
             // （Deref 借用限制 → 拷贝局部再调用，见 `_updateGlobalTransformMatrix` 注）
@@ -1387,15 +1409,13 @@ impl Slot {
             return;
         };
 
-        // :821-822 只有变化才动
-        let changed = self
-            .display_frames
-            .get(index)
-            .expect("displayFrames[index]（TS 越界同样崩溃，Slot.ts:821）")
-            .raw_display_data
-            != display_data;
-        if !changed {
-            return;
+        // Slot.ts:821 compares object identity. Identical data from another
+        // skin may have a different cache binding.
+        let old = &self.display_frames[index].raw_display_data;
+        match (old, &display_data) {
+            (None, None) => return,
+            (Some(old), Some(new)) if Arc::ptr_eq(old, new) => return,
+            _ => {}
         }
 
         // :825-833 传 null → 回退 defaultSkin（先解析再做可变借用）
@@ -1615,6 +1635,9 @@ impl Slot {
     pub fn set_display_frame_count(&mut self, value: usize) {
         let prev_count = self.display_frames.len(); // :1075
         if prev_count < value {
+            if prev_count == 0 {
+                self.display_frames.reserve_exact(value);
+            }
             // :1076 扩容（TS 从池借 DisplayFrame → Rust default，_onClear 等价）
             self.display_frames
                 .resize_with(value, DisplayFrame::default); // :1077-1081
@@ -1758,9 +1781,8 @@ impl Slot {
     /// （raw/mesh 不回池、由工厂拥有），最后字段复位（:294-329 逐行）。
     ///
     /// 偏差：
-    /// - `_on_clear` 拿不到 [`RuntimeCtx`]（阶段 3 借用契约）→ 子骨架的 `dispose()`
-    ///   （TS:279）**只记 TODO**，由 arena dispose 路径（任务 6/7：dispose 骨架时
-    ///   经 `Slot::child_armature` 递归释放）承担；
+    /// - 子骨架由 `BaseFactory::dispose_armature_now` 统一回收。工厂在清空槽之前
+    ///   已收集当前子骨架和所有候选显示帧持有的子骨架。
     /// - DisplayFrame “回池”（TS:274 returnToPool → `_onClear`）在 Rust 为直接
     ///   drop/复位（D-3.1 池语义偏差：Bone/Slot/DisplayFrame 随 Armature 生灭）。
     pub fn on_clear(&mut self) {
@@ -1779,6 +1801,7 @@ impl Slot {
             let display = display_frame.display.unwrap_or(DisplayHandle::Null);
             if display != raw_display
                 && display != mesh_display
+                && !matches!(display, DisplayHandle::Armature(_))
                 && !dispose_display_list.contains(&display)
             {
                 dispose_display_list.push(display);
@@ -1787,18 +1810,7 @@ impl Slot {
 
         // :277-284
         for each_display in dispose_display_list {
-            if let DisplayHandle::Armature(child_idx) = each_display {
-                // TS:279 `eachDisplay.dispose()`——`_on_clear` 无 world 句柄（阶段 3
-                // 借用契约：自身骨架不在 arena），子骨架释放交给 arena dispose 路径。
-                // TODO 阶段 7 / arena 语义：dispose 骨架时经 `child_armature` 递归释放
-                log::warn!(
-                    "slot {}: child armature {} not disposed in on_clear (needs RuntimeCtx, Slot.ts:279)",
-                    self.slot_name,
-                    child_idx.0
-                );
-            } else {
-                self.adapter.dispose_display(each_display, true); // :282 isRelease = true
-            }
+            self.adapter.dispose_display(each_display, true); // :282 isRelease = true
         }
 
         // :286-292（raw/mesh 不回池，isRelease = false）

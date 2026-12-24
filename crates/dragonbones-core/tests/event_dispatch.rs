@@ -320,3 +320,103 @@ fn sound_reaches_manager_without_armature_listener() {
     }
     assert_eq!(sounds, 1, "Sound action 应恰好到达 manager 一次");
 }
+
+#[test]
+fn finite_clip_emits_completion_even_when_the_action_cursor_stays_on_one_frame() {
+    let (mut factory, idx, log) = fixture(true);
+    factory
+        .armature_mut(idx)
+        .animation
+        .play(Some("sfx"), 1)
+        .unwrap();
+    factory.advance_time(0.25);
+    log.drain();
+    factory.advance_time(0.75);
+    factory.advance_time(0.25);
+    let events = log.drain();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.event_type.as_str())
+            .collect::<Vec<_>>(),
+        [EventObject::LOOP_COMPLETE, EventObject::COMPLETE]
+    );
+}
+
+#[test]
+fn queued_events_keep_the_retired_state_identity_and_do_not_repeat_frame_zero() {
+    let (mut factory, id, log) = fixture(true);
+    let first = factory
+        .armature_mut(id)
+        .animation
+        .play(Some("sfx"), 1)
+        .unwrap();
+    factory.advance_one(id, 0.);
+    factory.advance_one(id, 0.1);
+    factory.armature_mut(id).animation.reset();
+    let next = factory
+        .armature_mut(id)
+        .animation
+        .play(Some("sfx"), 1)
+        .unwrap();
+    assert_ne!(first, next);
+    factory.advance_time(0.1);
+    let events = log.drain();
+    for state in [first, next] {
+        let from_state: Vec<_> = events
+            .iter()
+            .filter(|e| e.state_id == Some(state))
+            .collect();
+        assert!(
+            from_state
+                .iter()
+                .all(|e| e.animation_name.as_deref() == Some("sfx"))
+        );
+        for name in ["tick", "boom"] {
+            assert_eq!(
+                from_state.iter().filter(|ev| ev.name == name).count(),
+                1,
+                "{name}, {state:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn advancing_zero_then_one_tick_emits_each_initial_action_only_once() {
+    let data = serde_json::json!({
+        "version": "5.5", "frameRate": 24, "name":"start",
+        "armature":[{"name":"actor","animation":[{
+            "name":"shoot","duration":24,
+            "frame":[{"duration":12,"events":[{"name":"fire"}]},
+                     {"duration":12,"events":[{"name":"reload"}]}]
+        }]}]
+    });
+    let mut factory = BaseFactory::new();
+    factory.parse_dragon_bones_data(&data, "key").unwrap();
+    let log = EventLog::default();
+    let mut proxy = RecordingProxy::new(log.clone());
+    proxy.record_all();
+    let idx = factory
+        .build_armature("actor", "key", "", "", Box::new(proxy))
+        .unwrap();
+    factory.attach_armature(factory.root_clock(), idx).unwrap();
+    factory
+        .armature_mut(idx)
+        .animation
+        .play(Some("shoot"), 1)
+        .unwrap();
+    factory.advance_one(idx, 0.0);
+    factory.advance_time(0.1);
+    let events = log.drain();
+    assert_eq!(events.iter().filter(|e| e.name == "fire").count(), 1);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == EventObject::START)
+            .count(),
+        1
+    );
+    factory.advance_time(0.5);
+    assert_eq!(log.drain().iter().filter(|e| e.name == "reload").count(), 1);
+}

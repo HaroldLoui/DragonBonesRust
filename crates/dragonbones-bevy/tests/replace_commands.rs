@@ -152,13 +152,39 @@ fn command_errors(app: &App) -> Vec<DragonBonesCommandError> {
         .collect()
 }
 
+fn wallnut_pair(share: bool) -> (App, Entity, Entity, Entity) {
+    let mut app = test_app();
+    app.world_mut()
+        .get_non_send_mut::<DragonBonesRuntime>()
+        .unwrap()
+        .share_image_meshes = share;
+    let root = spawn_wallnut(&mut app);
+    let request = app
+        .world()
+        .get::<DragonBonesArmature>(root)
+        .unwrap()
+        .clone();
+    let peer = app.world_mut().spawn(request).id();
+    app.update();
+    let (_, peer_slot) = body_front_slot(&app, peer);
+    let (_, slot_entity) = body_front_slot(&app, root);
+    assert_eq!(
+        app.world().get::<Mesh2d>(peer_slot).unwrap().0
+            == app.world().get::<Mesh2d>(slot_entity).unwrap().0,
+        share
+    );
+    (app, root, slot_entity, peer_slot)
+}
+
 #[test]
 fn replace_display_command_updates_texture_and_mesh_in_the_same_frame() {
-    let mut app = test_app();
-    let root = spawn_wallnut(&mut app);
-    app.update();
+    for share in [false, true] {
+        check_replace_display(share);
+    }
+}
 
-    let (_, slot_entity) = body_front_slot(&app, root);
+fn check_replace_display(share: bool) {
+    let (mut app, root, slot_entity, peer_slot) = wallnut_pair(share);
     assert_eq!(slot_texture_name(&app, root).as_deref(), Some("front0"));
     let before = mesh_uvs(&app, slot_entity);
 
@@ -180,21 +206,33 @@ fn replace_display_command_updates_texture_and_mesh_in_the_same_frame() {
         before,
         "the slot mesh must be rebuilt with the new UVs in the same frame"
     );
+    let after = mesh_uvs(&app, slot_entity);
+    app.world_mut().run_schedule(PostUpdate);
+    assert_eq!(mesh_uvs(&app, slot_entity), after);
+    assert_eq!(mesh_uvs(&app, peer_slot), before);
     assert!(command_errors(&app).is_empty());
 }
 
 #[test]
 fn clear_display_command_empties_the_slot() {
-    let mut app = test_app();
-    let root = spawn_wallnut(&mut app);
-    app.update();
+    for share in [false, true] {
+        check_clear_display(share);
+    }
+}
 
-    let (_, slot_entity) = body_front_slot(&app, root);
+fn check_clear_display(share: bool) {
+    let (mut app, root, slot_entity, peer_slot) = wallnut_pair(share);
+    let before = mesh_uvs(&app, peer_slot);
     app.world_mut()
         .write_message(DragonBonesCommand::clear_display(root, "body_front"));
     app.update();
 
     assert_eq!(slot_texture_name(&app, root), None);
+    assert_eq!(mesh_uvs(&app, peer_slot), before);
+    assert_ne!(
+        app.world().get::<Mesh2d>(peer_slot).unwrap().0,
+        app.world().get::<Mesh2d>(slot_entity).unwrap().0
+    );
     // The mesh is rebuilt to the empty placeholder (three zeroed vertices).
     assert!(
         mesh_uvs(&app, slot_entity)
@@ -221,4 +259,68 @@ fn unknown_skin_is_reported_without_changing_the_armature() {
         "error should name the missing skin: {errors:?}"
     );
     assert_eq!(slot_texture_name(&app, root).as_deref(), Some("front0"));
+}
+
+#[test]
+fn cached_paused_displays_and_atlas_swaps_refresh_without_a_time_step() {
+    use dragonbones_bevy::DragonBonesAnimationStatus;
+    let (mut app, root, slot, peer_slot) = wallnut_pair(true);
+    let mut roots = app
+        .world_mut()
+        .query_filtered::<Entity, With<DragonBonesArmature>>();
+    let peer = roots.iter(app.world()).find(|&e| e != root).unwrap();
+    for entity in [root, peer] {
+        app.world_mut()
+            .write_message(DragonBonesCommand::pause(entity));
+        app.world_mut()
+            .write_message(DragonBonesCommand::set_cache_frame_rate(entity, 24.));
+    }
+    app.update();
+    let frame = |app: &App, entity| {
+        app.world()
+            .get::<DragonBonesAnimationStatus>(entity)
+            .unwrap()
+            .cache_frame_index()
+            .expect("paused actor uses the cache")
+    };
+    let index = frame(&app, root);
+    let original = mesh_uvs(&app, slot);
+    let handle = app
+        .world()
+        .get::<DragonBonesArmature>(root)
+        .unwrap()
+        .atlas
+        .clone();
+    let mut atlases = app.world_mut().resource_mut::<Assets<AtlasAsset>>();
+    let mut page = atlases.get(&handle).unwrap().clone();
+    Arc::make_mut(page.data.textures.get_mut("front0").unwrap())
+        .region
+        .x += 1.;
+    let replacement = atlases.add(page);
+    app.world_mut()
+        .write_message(DragonBonesCommand::replace_atlas(root, 0, replacement));
+    app.update();
+    assert!(command_errors(&app).is_empty());
+    let changed = mesh_uvs(&app, slot);
+    assert_ne!(original, changed, "the atlas region changed");
+    assert_eq!(mesh_uvs(&app, peer_slot), changed);
+    app.world_mut()
+        .write_message(DragonBonesCommand::replace_display(
+            root,
+            "body_front",
+            "body_front3",
+        ));
+    app.update();
+    assert_eq!(slot_texture_name(&app, root).as_deref(), Some("front3"));
+    assert_ne!(mesh_uvs(&app, slot), changed);
+    app.world_mut()
+        .write_message(DragonBonesCommand::clear_display(root, "body_front"));
+    app.update();
+    assert!(slot_texture_name(&app, root).is_none());
+    assert_eq!(
+        app.world().get::<Visibility>(slot),
+        Some(&Visibility::Hidden)
+    );
+    assert_eq!(mesh_uvs(&app, peer_slot), changed);
+    assert_eq!(frame(&app, root), index);
 }

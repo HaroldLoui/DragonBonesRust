@@ -3,21 +3,43 @@ use std::sync::Arc;
 
 use bevy::asset::AssetApp;
 use bevy::camera::visibility::VisibilitySystems;
+use bevy::ecs::entity::EntityHashMap;
+use bevy::ecs::system::SystemParam;
 use bevy::math::Affine3A;
+use bevy::platform::collections::HashMap as BevyHashMap;
 use bevy::prelude::*;
 use bevy::sprite_render::Material2dPlugin;
 use bevy::transform::TransformSystems;
+use dragonbones_core::animation::StateId;
 use dragonbones_core::armature::{Armature, ArmatureIdx, DisplayHandle, SlotIdx};
 use dragonbones_core::factory::BaseFactory;
 
+use crate::DragonBonesAnimationStatus;
 use crate::asset::{AtlasAsset, AtlasAssetLoader, SkeletonAsset, SkeletonAssetLoader};
 use crate::blend::DragonBonesBlend;
+use crate::commands::apply_dragonbones_commands;
 use crate::events::{BevyArmatureProxy, DragonBonesEvent, DragonBonesEventQueue};
+use crate::image_pool::ImageMeshPool;
+use crate::loading::{
+    BuildAssets, BuildError, DragonBonesLoadErrorKind, DragonBonesLoadFailedEvent,
+    DragonBonesReadyEvent, DragonBonesRetry, DragonBonesTextureStatus, ResolvedAssets,
+};
 use crate::material::{self, DragonBonesMaterial, DragonBonesMaterials, MaterialKey};
 use crate::math::matrix_to_affine3a;
-use crate::player::{DragonBonesCommand, apply_dragonbones_commands};
+use crate::player::DragonBonesCommand;
 use crate::render;
 use crate::sync;
+
+type AtlasPages = Arc<[(Handle<Image>, UVec2)]>;
+
+/// The page list and Core's texture metadata have the same lifetime. A new
+/// instance must see replacements made by earlier users of this registration.
+pub(crate) struct AtlasRegistration {
+    users: usize,
+    pub(crate) pages: AtlasPages,
+}
+
+type ArmatureBindings = BevyHashMap<ArmatureIdx, ArmatureBinding>;
 
 /// Non-send runtime state. `BaseFactory` contains trait objects
 /// (`Box<dyn ArmatureProxy>`, `Box<dyn EventDispatcher>`) without `Send` bounds,
@@ -25,22 +47,32 @@ use crate::sync;
 /// thread.
 #[derive(Default)]
 pub struct DragonBonesRuntime {
+    /// Advanced access. Do not build or dispose adapter-owned instances here.
+    /// Use commands, entity despawn and the read-only status component in games.
     pub factory: BaseFactory,
+    /// Share identical image quads on subsequent builds, including child armatures.
+    /// Defaults to false. Existing slots retain their ownership until a tint or
+    /// display write or despawn. Keep this off if game code edits mesh assets directly.
+    pub share_image_meshes: bool,
     /// Adapter bookkeeping for every built armature, used to release core and
     /// GPU state when the root entity is despawned.
-    pub(crate) bindings: HashMap<ArmatureIdx, ArmatureBinding>,
+    pub(crate) bindings: ArmatureBindings,
     /// `factory.data_map` / `factory.atlas_map` reference counts. The adapter
     /// registers one entry per unique asset handle; the entry is removed with
     /// the last armature that used it.
     data_refs: HashMap<String, usize>,
-    atlas_refs: HashMap<String, usize>,
+    pub(crate) atlas_refs: HashMap<String, AtlasRegistration>,
 }
 
 /// What the adapter owns on behalf of one armature instance.
 pub(crate) struct ArmatureBinding {
-    root: Entity,
-    slots: Vec<Entity>,
-    meshes: Vec<Handle<Mesh>>,
+    pub(crate) instance_id: u64,
+    pub(crate) textures_dirty: bool,
+    /// Per-state speed overrides survive an armature-wide pause.
+    pub(crate) state_speeds: Vec<(StateId, f64)>,
+    pub(crate) root: Entity,
+    /// Stable SlotIdx order, independent of the public draw-order list.
+    pub(crate) slots: Vec<(Entity, Handle<Mesh>)>,
     /// Every `(atlas image, blend mode)` material key this armature acquired,
     /// deduplicated. Cleanup releases exactly these keys, so the shared material
     /// cache's reference counts stay balanced even when slots change blend mode
@@ -52,7 +84,7 @@ pub(crate) struct ArmatureBinding {
     /// Atlas pages per factory atlas key. The primary build key maps to the
     /// pages passed to `spawn_armature_slots`; cross-data skin replacement adds
     /// further keys here.
-    pub(crate) atlas_sets: HashMap<String, Vec<(Handle<Image>, UVec2)>>,
+    pub(crate) atlas_sets: HashMap<String, AtlasPages>,
     /// Extra `(data, atlas)` registrations made by cross-data skin replacement;
     /// released with the armature.
     pub(crate) extra_registrations: Vec<(String, String)>,
@@ -70,6 +102,24 @@ pub(crate) struct ArmatureBinding {
     /// `Visibility` has to resync the slots so concrete inherited/hidden values
     /// stay in sync with the pose.
     pub(crate) last_visible: Option<bool>,
+}
+
+impl ArmatureBinding {
+    // Core resolves an initial clip's authored scale before the adapter sees
+    // the state. Preserve it just like a targeted override on pause/resume.
+    fn initial_speeds(arm: &Armature) -> Vec<(StateId, f64)> {
+        arm.animation
+            .states()
+            .filter_map(|(id, s)| (s.time_scale != 1.0).then_some((id, s.time_scale)))
+            .collect()
+    }
+
+    pub(crate) fn desired_speed(&self, id: StateId, default: f64) -> f64 {
+        self.state_speeds
+            .iter()
+            .find(|(key, _)| *key == id)
+            .map_or(default, |(_, speed)| *speed)
+    }
 }
 
 /// Adapter-level playback state for one armature root.
@@ -123,6 +173,7 @@ pub struct DragonBonesChildArmature {
 /// attachment out of Bevy's transform hierarchy avoids propagation overwriting
 /// the affine written by the adapter.
 #[derive(Component, Clone, Debug)]
+#[require(GlobalTransform, DragonBonesAttachmentStatus)]
 pub struct DragonBonesBoneAttachment {
     /// Armature root entity (carries [`DragonBonesInstance`]).
     pub root: Entity,
@@ -132,18 +183,29 @@ pub struct DragonBonesBoneAttachment {
     pub offset: Transform,
 }
 
+/// Updated by [`DragonBonesSystems::SyncAttachments`]. When the target is
+/// unavailable the adapter leaves the attachment alive and stops writing its
+/// transform. Gameplay can hide, retarget or despawn the entity.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DragonBonesAttachmentStatus {
+    #[default]
+    MissingRoot,
+    MissingBone,
+    Attached,
+}
+
 /// Tuning knobs for the adapter's per-frame slot sync.
 ///
-/// The resource must be inserted *before* [`DragonBonesPlugin`] to take effect
-/// (the plugin only calls `init_resource`, which keeps an existing value).
+/// [`DragonBonesPlugin`] preserves an existing resource. Changes made at
+/// runtime take effect on the next [`DragonBonesSystems::SyncTransforms`].
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DragonBonesSyncConfig {
-    /// Skip the whole per-slot sync pass for an armature whose pose hash and
-    /// root affine are unchanged since the previous frame.
-    ///
-    /// This is what makes idle armatures (paused animation, static props) cheap:
-    /// instead of rewriting every slot, the adapter only hashes the pose. Set to
-    /// `false` to force the pre-optimization behaviour (every slot, every frame).
+    /// Skip slot updates when the pose, effective root transform and visibility
+    /// are unchanged and propagation has left the slot transforms intact.
+    /// A root-only change restores world transforms and visibility without
+    /// rewriting the pose's geometry or materials.
+    /// Set to `false` to update every slot without hashing. Re-enabling this
+    /// option starts with one full sync.
     pub skip_clean_armatures: bool,
 }
 
@@ -157,14 +219,13 @@ impl Default for DragonBonesSyncConfig {
 
 /// Cross-armature draw-order aid.
 ///
-/// Within one armature, slots already get a deterministic z from their order.
-/// When several top-level armatures share the same root z, set
-/// `armature_z_step` to a value larger than one armature's slot span
-/// (`slot_count * 0.001`) to keep each armature's slots contiguous. Layering by
-/// gameplay intent still belongs on the root `Transform::translation.z`.
+/// For roots at equal depth, use a step larger than the greatest accumulated
+/// slot depth in any tree. Each slot adds `draw_rank * 0.001` to its effective
+/// root z. A child root inherits the depth of its parent slot.
 #[derive(Resource, Debug, Clone, Copy, PartialEq)]
 pub struct DragonBonesSorting {
-    /// Extra z per top-level armature index. `0.0` keeps the old behaviour.
+    /// Extra z per top-level armature index. This leaves the game root's
+    /// transform untouched. Defaults to `0.0`.
     pub armature_z_step: f32,
 }
 
@@ -180,9 +241,7 @@ impl DragonBonesRuntime {
     /// Splits the runtime into the core factory and the adapter bindings so the
     /// sync system can hold an immutable factory borrow and a mutable bindings
     /// borrow at the same time.
-    pub(crate) fn split_mut(
-        &mut self,
-    ) -> (&BaseFactory, &mut HashMap<ArmatureIdx, ArmatureBinding>) {
+    pub(crate) fn split_mut(&mut self) -> (&BaseFactory, &mut ArmatureBindings) {
         (&self.factory, &mut self.bindings)
     }
 
@@ -218,12 +277,29 @@ impl DragonBonesRuntime {
         Some(matrix_to_affine3a(&bone.base.global_transform_matrix, 0.0))
     }
 
+    pub(crate) fn register_atlas(&mut self, key: &str, atlases: &[&AtlasAsset]) -> AtlasPages {
+        let registration = self.atlas_refs.entry(key.to_owned()).or_insert_with(|| {
+            self.factory.atlas_map.insert(
+                key.to_owned(),
+                atlases.iter().map(|page| page.data.clone()).collect(),
+            );
+            AtlasRegistration {
+                users: 0,
+                pages: atlases.iter().map(|page| page.page()).collect(),
+            }
+        });
+        Arc::clone(&registration.pages)
+    }
+
     pub(crate) fn retain_data(&mut self, dragon_bones_key: &str, atlas_key: &str) {
         *self
             .data_refs
             .entry(dragon_bones_key.to_owned())
             .or_insert(0) += 1;
-        *self.atlas_refs.entry(atlas_key.to_owned()).or_insert(0) += 1;
+        self.atlas_refs
+            .get_mut(atlas_key)
+            .expect("registered atlas")
+            .users += 1;
     }
 
     /// Removes registrations made for a build that failed before any armature
@@ -232,7 +308,12 @@ impl DragonBonesRuntime {
         if self.data_refs.get(dragon_bones_key).copied().unwrap_or(0) == 0 {
             let _ = self.factory.data_map.shift_remove(dragon_bones_key);
         }
-        if self.atlas_refs.get(atlas_key).copied().unwrap_or(0) == 0 {
+        if self
+            .atlas_refs
+            .get(atlas_key)
+            .is_some_and(|registration| registration.users == 0)
+        {
+            self.atlas_refs.remove(atlas_key);
             let _ = self.factory.atlas_map.shift_remove(atlas_key);
         }
     }
@@ -245,9 +326,9 @@ impl DragonBonesRuntime {
                 let _ = self.factory.data_map.shift_remove(dragon_bones_key);
             }
         }
-        if let Some(count) = self.atlas_refs.get_mut(atlas_key) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
+        if let Some(registration) = self.atlas_refs.get_mut(atlas_key) {
+            registration.users -= 1;
+            if registration.users == 0 {
                 self.atlas_refs.remove(atlas_key);
                 let _ = self.factory.atlas_map.shift_remove(atlas_key);
             }
@@ -267,6 +348,31 @@ pub struct DragonBonesArmature {
     /// Animation to play when the armature is built. `None` plays the data's
     /// default animation, if any.
     pub animation: Option<String>,
+}
+
+impl DragonBonesArmature {
+    /// Build a request that plays the authored default, or displays a static rig.
+    #[must_use]
+    pub fn new(
+        skeleton: Handle<SkeletonAsset>,
+        atlas: Handle<AtlasAsset>,
+        armature_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            skeleton,
+            atlas,
+            armature_name: armature_name.into(),
+            animation: None,
+        }
+    }
+
+    /// Require a named clip at build time. A missing clip fails the request
+    /// with [`DragonBonesLoadErrorKind::AnimationNotFound`].
+    #[must_use]
+    pub fn with_animation(mut self, name: impl Into<String>) -> Self {
+        self.animation = Some(name.into());
+        self
+    }
 }
 
 /// Build state of a [`DragonBonesArmature`] request.
@@ -296,7 +402,7 @@ pub enum DragonBonesArmaturePhase {
     },
 }
 
-fn request_hash(request: &DragonBonesArmature) -> u64 {
+fn request_hash(request: &DragonBonesArmature, extras: Option<&DragonBonesExtraAtlases>) -> u64 {
     const SEED: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut hash = SEED;
@@ -317,6 +423,11 @@ fn request_hash(request: &DragonBonesArmature) -> u64 {
     }
     mix_asset_id(&mut mix, request.skeleton.id());
     mix_asset_id(&mut mix, request.atlas.id());
+    if let Some(extras) = extras {
+        for page in &extras.0 {
+            mix_asset_id(&mut mix, page.id());
+        }
+    }
     hash
 }
 
@@ -339,6 +450,8 @@ fn mix_asset_id<A: bevy::asset::Asset>(mix: &mut impl FnMut(u64), id: bevy::asse
 #[derive(Component)]
 pub struct DragonBonesInstance {
     pub armature: ArmatureIdx,
+    /// Entities in the draw order at assembly time. Use
+    /// [`crate::DragonBonesQuery::slot_entity`] for stable lookup by name.
     pub slots: Vec<Entity>,
 }
 
@@ -353,9 +466,14 @@ pub struct DragonBonesSlot {
 pub enum DragonBonesSystems {
     /// Release armatures whose root entity disappeared before building new ones.
     Cleanup,
+    /// Assemble requests and send [`DragonBonesReadyEvent`] in Update.
     Setup,
+    /// Apply commands, advance Core, refresh snapshots and forward events in Update.
     Advance,
+    /// Publish world-space transforms in PostUpdate after Bevy propagation.
     SyncTransforms,
+    /// Read attachment GlobalTransforms after this set in PostUpdate.
+    SyncAttachments,
 }
 
 /// Bevy plugin for the DragonBones adapter.
@@ -392,10 +510,13 @@ impl Plugin for DragonBonesPlugin {
             .register_asset_loader(SkeletonAssetLoader)
             .register_asset_loader(AtlasAssetLoader)
             .init_resource::<DragonBonesMaterials>()
+            .init_resource::<ImageMeshPool>()
             .init_resource::<DragonBonesSyncConfig>()
             .init_resource::<DragonBonesSorting>()
             .insert_non_send(event_queue)
             .add_message::<DragonBonesEvent>()
+            .add_message::<DragonBonesReadyEvent>()
+            .add_message::<DragonBonesLoadFailedEvent>()
             .add_message::<DragonBonesCommand>()
             .add_message::<crate::player::DragonBonesCommandError>()
             .insert_non_send(runtime)
@@ -412,6 +533,9 @@ impl Plugin for DragonBonesPlugin {
                 PostUpdate,
                 DragonBonesSystems::SyncTransforms
                     .after(TransformSystems::Propagate)
+                    // Mesh changes must reach bounds and retained Transparent2d
+                    // sort keys before Bevy checks material specialization.
+                    .before(bevy::asset::AssetEventSystems)
                     .before(VisibilitySystems::VisibilityPropagate)
                     .before(VisibilitySystems::CalculateBounds)
                     .before(VisibilitySystems::UpdateFrusta)
@@ -428,6 +552,8 @@ impl Plugin for DragonBonesPlugin {
                         // same frame.
                         apply_dragonbones_commands,
                         advance_dragonbones,
+                        crate::status::sync_status,
+                        crate::loading::sync_textures,
                         crate::events::forward_dragonbones_events,
                     )
                         .chain()
@@ -441,9 +567,31 @@ impl Plugin for DragonBonesPlugin {
             .add_systems(
                 PostUpdate,
                 sync::sync_bone_attachments
+                    .in_set(DragonBonesSystems::SyncAttachments)
                     .after(DragonBonesSystems::SyncTransforms)
                     .before(VisibilitySystems::VisibilityPropagate),
             );
+    }
+}
+
+/// Built only on frames with a burst of removal notifications. The live
+/// bindings remain authoritative when both a parent and a child are removed.
+struct RemovalIndex {
+    roots: EntityHashMap<ArmatureIdx>,
+    children: BevyHashMap<ArmatureIdx, Vec<ArmatureIdx>>,
+}
+
+impl RemovalIndex {
+    fn new(bindings: &ArmatureBindings) -> Self {
+        let mut roots = EntityHashMap::with_capacity(bindings.len());
+        let mut children = BevyHashMap::<_, Vec<_>>::default();
+        for (&id, binding) in bindings {
+            roots.insert(binding.root, id);
+            if let Some(parent) = binding.parent {
+                children.entry(parent).or_default().push(id);
+            }
+        }
+        Self { roots, children }
     }
 }
 
@@ -456,21 +604,36 @@ impl Plugin for DragonBonesPlugin {
 /// [`DragonBonesSystems::Cleanup`] is ordered before
 /// [`DragonBonesSystems::Advance`]. Child armatures are disposed by core's own
 /// recursive BFS, so the adapter only releases their GPU assets and entities.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 fn cleanup_armatures(
     mut commands: Commands,
     mut removed: RemovedComponents<DragonBonesInstance>,
+    event_queue: NonSend<DragonBonesEventQueue>,
     mut runtime: NonSendMut<DragonBonesRuntime>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<DragonBonesMaterial>>,
     mut material_cache: ResMut<DragonBonesMaterials>,
+    mut image_pool: ResMut<ImageMeshPool>,
 ) {
+    // One parent/child pair can emit two notifications. For sparse removals
+    // a few linear scans cost less than indexing the whole scene.
+    const MIN_REMOVAL_EVENTS_FOR_INDEX: usize = 8;
+    let index = (removed.len() >= MIN_REMOVAL_EVENTS_FOR_INDEX)
+        .then(|| RemovalIndex::new(&runtime.bindings));
+    let mut stack = Vec::new();
     for entity in removed.read() {
-        let Some(root_armature) = runtime
+        let root = match &index {
+            Some(index) => index.roots.get(&entity).copied(),
+            None => runtime
+                .bindings
+                .iter()
+                .find_map(|(&id, b)| (b.root == entity).then_some(id)),
+        };
+        let Some(root_armature) = root else { continue };
+        let Some(binding) = runtime
             .bindings
-            .iter()
-            .find(|(_, binding)| binding.root == entity)
-            .map(|(armature_idx, _)| *armature_idx)
+            .get(&root_armature)
+            .filter(|b| b.root == entity)
         else {
             continue;
         };
@@ -479,10 +642,7 @@ fn cleanup_armatures(
         // factory registrations, keep the core armature alive (the parent slot's
         // display still references it and core disposes it with the parent), and
         // warn because the adapter cannot respawn it until the parent is rebuilt.
-        let dispose_root = runtime
-            .bindings
-            .get(&root_armature)
-            .is_none_or(|binding| binding.parent.is_none());
+        let dispose_root = binding.parent.is_none();
         if !dispose_root {
             warn!(
                 "DragonBones: child armature root {:?} was removed directly; releasing its subtree, but it will not be respawned until the parent armature is rebuilt",
@@ -490,24 +650,28 @@ fn cleanup_armatures(
             );
         }
 
-        // Collect the armature and every child-armature binding below it.
-        let mut subtree = Vec::new();
-        let mut stack = vec![root_armature];
-        while let Some(current) = stack.pop() {
-            subtree.push(current);
-            for (armature_idx, binding) in &runtime.bindings {
-                if binding.parent == Some(current) {
-                    stack.push(*armature_idx);
-                }
-            }
-        }
-
-        for armature_idx in subtree {
+        // Taking the binding before traversing its children makes every
+        // later notification for this subtree a no-op.
+        stack.push(root_armature);
+        while let Some(armature_idx) = stack.pop() {
             let Some(binding) = runtime.bindings.remove(&armature_idx) else {
                 continue;
             };
-            for mesh in &binding.meshes {
-                meshes.remove(mesh.id());
+            if let Some(index) = &index {
+                if let Some(children) = index.children.get(&armature_idx) {
+                    stack.extend_from_slice(children);
+                }
+            } else {
+                stack.extend(
+                    runtime
+                        .bindings
+                        .iter()
+                        .filter_map(|(&id, b)| (b.parent == Some(armature_idx)).then_some(id)),
+                );
+            }
+            event_queue.unbind(armature_idx);
+            for (_, mesh) in &binding.slots {
+                image_pool.release(mesh.id(), &mut meshes);
             }
             for key in &binding.materials {
                 material_cache.release(*key, &mut materials);
@@ -521,10 +685,18 @@ fn cleanup_armatures(
             runtime.release_data(&binding.dragon_bones_key, &binding.atlas_key);
 
             if binding.parent.is_none() {
+                if let Ok(mut root) = commands.get_entity(binding.root) {
+                    root.remove::<(
+                        DragonBonesPlaybackState,
+                        DragonBonesAnimationStatus,
+                        DragonBonesArmatureState,
+                        DragonBonesTextureStatus,
+                    )>();
+                }
                 // Slots are Bevy children of the root, so they are already gone
                 // when the root was despawned; this only matters if a user
                 // removed the instance component while keeping the root alive.
-                for slot in binding.slots {
+                for (slot, _) in binding.slots {
                     if let Ok(mut slot_commands) = commands.get_entity(slot) {
                         slot_commands.despawn();
                     }
@@ -549,7 +721,7 @@ fn cleanup_armatures(
 /// Result of spawning one armature's slot entities.
 struct SpawnedSlots {
     slot_entities: Vec<Entity>,
-    mesh_handles: Vec<Handle<Mesh>>,
+    owned_slots: Vec<(Entity, Handle<Mesh>)>,
     material_keys: HashSet<MaterialKey>,
     dynamic_materials: Vec<Handle<DragonBonesMaterial>>,
 }
@@ -561,6 +733,7 @@ fn spawn_armature_slots(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<DragonBonesMaterial>,
     material_cache: &mut DragonBonesMaterials,
+    image_pool: &mut ImageMeshPool,
     runtime: &DragonBonesRuntime,
     parent: Entity,
     armature_idx: ArmatureIdx,
@@ -572,8 +745,12 @@ fn spawn_armature_slots(
         .get(armature_idx.index())
         .and_then(Option::as_ref)?;
     let armature_scale = armature.armature_data().scale;
+    // Preflight all fallible lookups before acquiring the first slot.
+    if atlas_pages.is_empty() {
+        return None;
+    }
     let mut slot_entities = Vec::with_capacity(armature.slots.len());
-    let mut mesh_handles = Vec::with_capacity(armature.slots.len());
+    let mut owned_slots = vec![(Entity::PLACEHOLDER, Handle::default()); armature.slots.len()];
     let mut dynamic_materials = Vec::new();
     // One shared material per (atlas page, blend mode) used by this armature;
     // the key set is what cleanup releases.
@@ -582,8 +759,8 @@ fn spawn_armature_slots(
         let page_index = slot
             .texture_atlas_ref()
             .map_or(0, |atlas| atlas.index)
-            .min(atlas_pages.len().saturating_sub(1));
-        let (atlas_image, atlas_size) = atlas_pages.get(page_index)?;
+            .min(atlas_pages.len() - 1);
+        let (atlas_image, atlas_size) = &atlas_pages[page_index];
         let blend = DragonBonesBlend::from_core(slot.blend_mode);
         let color_offset = crate::math::slot_color_offset(slot);
         let (material, offset_material) = if color_offset == Vec4::ZERO {
@@ -610,6 +787,7 @@ fn spawn_armature_slots(
         let (entity, mesh) = render::spawn_slot(
             commands,
             meshes,
+            runtime.share_image_meshes.then_some(&mut *image_pool),
             parent,
             armature_idx,
             armature,
@@ -623,12 +801,12 @@ fn spawn_armature_slots(
             offset_material,
         );
         slot_entities.push(entity);
-        mesh_handles.push(mesh);
+        owned_slots[slot.idx.index()] = (entity, mesh);
     }
     let material_keys = armature_materials.into_keys().collect();
     Some(SpawnedSlots {
         slot_entities,
-        mesh_handles,
+        owned_slots,
         material_keys,
         dynamic_materials,
     })
@@ -675,10 +853,13 @@ fn spawn_child_armatures(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<DragonBonesMaterial>,
     material_cache: &mut DragonBonesMaterials,
+    image_pool: &mut ImageMeshPool,
+    event_queue: &DragonBonesEventQueue,
     parent_idx: ArmatureIdx,
     parent_slot_entities: &[Entity],
-    atlas_pages: &[(Handle<Image>, UVec2)],
+    atlas_pages: &AtlasPages,
 ) {
+    let root = runtime.bindings[&parent_idx].root;
     let mut pending: Vec<(ArmatureIdx, Entity, ArmatureIdx)> = {
         let Some(parent) = runtime
             .factory
@@ -697,6 +878,13 @@ fn spawn_child_armatures(
         if runtime.bindings.contains_key(&child_idx) {
             continue;
         }
+        let Some((db_key, atlas_key)) = runtime
+            .bindings
+            .get(&parent_armature)
+            .map(|binding| (binding.dragon_bones_key.clone(), binding.atlas_key.clone()))
+        else {
+            continue;
+        };
         let child_root = commands
             .spawn((
                 Transform::default(),
@@ -713,19 +901,12 @@ fn spawn_child_armatures(
             meshes,
             materials,
             material_cache,
+            image_pool,
             runtime,
             child_root,
             child_idx,
             atlas_pages,
         ) else {
-            commands.entity(child_root).despawn();
-            continue;
-        };
-        let Some((db_key, atlas_key)) = runtime
-            .bindings
-            .get(&parent_armature)
-            .map(|binding| (binding.dragon_bones_key.clone(), binding.atlas_key.clone()))
-        else {
             commands.entity(child_root).despawn();
             continue;
         };
@@ -741,12 +922,14 @@ fn spawn_child_armatures(
             child_idx,
             ArmatureBinding {
                 root: child_root,
-                slots: spawned.slot_entities.clone(),
-                meshes: spawned.mesh_handles,
+                instance_id: event_queue.bind(child_idx, child_root, root),
+                state_speeds: ArmatureBinding::initial_speeds(runtime.factory.armature(child_idx)),
+                textures_dirty: true,
+                slots: spawned.owned_slots,
                 materials: spawned.material_keys,
                 dynamic_materials: spawned.dynamic_materials,
                 dragon_bones_key: db_key,
-                atlas_sets: HashMap::from([(atlas_key.clone(), atlas_pages.to_vec())]),
+                atlas_sets: HashMap::from([(atlas_key.clone(), Arc::clone(atlas_pages))]),
                 extra_registrations: Vec::new(),
                 atlas_key,
                 last_root: None,
@@ -761,6 +944,8 @@ fn spawn_child_armatures(
                 slots: spawned.slot_entities,
             },
             DragonBonesPlaybackState::default(),
+            DragonBonesAnimationStatus::default(),
+            DragonBonesTextureStatus::default(),
         ));
         pending.extend(
             grandchildren
@@ -770,256 +955,76 @@ fn spawn_child_armatures(
     }
 }
 
-fn set_state(
-    commands: &mut Commands,
-    root: Entity,
-    state: Option<Mut<DragonBonesArmatureState>>,
-    phase: DragonBonesArmaturePhase,
-    request_hash: u64,
-) {
-    match state {
-        Some(mut state) => {
-            if state.phase != phase {
-                state.phase = phase;
-            }
-            state.request_hash = request_hash;
-        }
-        None => {
-            commands.entity(root).insert(DragonBonesArmatureState {
-                phase,
-                request_hash,
-            });
-        }
-    }
+/// Shared setup resources for the root and all nested displays.
+#[derive(SystemParam)]
+struct Builder<'w> {
+    runtime: NonSendMut<'w, DragonBonesRuntime>,
+    meshes: ResMut<'w, Assets<Mesh>>,
+    materials: ResMut<'w, Assets<DragonBonesMaterial>>,
+    material_cache: ResMut<'w, DragonBonesMaterials>,
+    image_pool: ResMut<'w, ImageMeshPool>,
+    queue: NonSend<'w, DragonBonesEventQueue>,
 }
 
-fn warn_waiting(
-    commands: &mut Commands,
-    root: Entity,
-    state: Option<Mut<DragonBonesArmatureState>>,
-    armature_name: &str,
-    missing: &str,
-    request_hash: u64,
-) {
-    let already_waiting = state
-        .as_ref()
-        .is_some_and(|state| state.phase == DragonBonesArmaturePhase::WaitingForAssets);
-    if !already_waiting {
-        warn!("DragonBones: waiting for the {missing} asset of armature `{armature_name}`");
-    }
-    set_state(
-        commands,
-        root,
-        state,
-        DragonBonesArmaturePhase::WaitingForAssets,
-        request_hash,
-    );
-}
-
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn setup_armatures(
-    mut commands: Commands,
-    mut runtime: NonSendMut<DragonBonesRuntime>,
-    skeletons: Res<Assets<SkeletonAsset>>,
-    atlases: Res<Assets<AtlasAsset>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<DragonBonesMaterial>>,
-    mut material_cache: ResMut<DragonBonesMaterials>,
-    event_queue: NonSend<DragonBonesEventQueue>,
-    mut query: Query<(
-        Entity,
-        Ref<DragonBonesArmature>,
-        Option<&DragonBonesInstance>,
-        Option<&mut DragonBonesArmatureState>,
-        Option<&DragonBonesExtraAtlases>,
-    )>,
-) {
-    for (root, request_ref, instance, mut state, extras) in &mut query {
-        let request: &DragonBonesArmature = &request_ref;
-        let hash = request_hash(request);
-        if instance.is_some() {
-            // The request is a one-shot build descriptor; ignore later field
-            // changes but warn once per distinct request.
-            match state.as_mut() {
-                Some(state) => {
-                    if state.request_hash != hash {
-                        warn!(
-                            "DragonBones: changes to DragonBonesArmature `{}` after it was built are ignored (use DragonBonesCommand)",
-                            request.armature_name
-                        );
-                        state.request_hash = hash;
-                    }
-                    if state.phase != DragonBonesArmaturePhase::Ready {
-                        state.phase = DragonBonesArmaturePhase::Ready;
-                    }
-                }
-                None => {
-                    commands.entity(root).insert(DragonBonesArmatureState {
-                        phase: DragonBonesArmaturePhase::Ready,
-                        request_hash: hash,
-                    });
-                }
-            }
-            continue;
-        }
-        let Some(skeleton) = skeletons.get(&request.skeleton) else {
-            warn_waiting(
-                &mut commands,
-                root,
-                state,
-                &request.armature_name,
-                "skeleton",
-                hash,
-            );
-            continue;
-        };
-        let Some(atlas) = atlases.get(&request.atlas) else {
-            warn_waiting(
-                &mut commands,
-                root,
-                state,
-                &request.armature_name,
-                "atlas",
-                hash,
-            );
-            continue;
-        };
-
-        // Primary atlas plus optional extra `_tex.json` pages, in registration
-        // order. Waiting for any page keeps the whole request in
-        // `WaitingForAssets`.
-        let mut atlas_handles = vec![request.atlas.clone()];
-        if let Some(extras) = extras {
-            for handle in &extras.0 {
-                if !atlas_handles.contains(handle) {
-                    atlas_handles.push(handle.clone());
-                }
-            }
-        }
-        let mut atlas_datas = Vec::with_capacity(atlas_handles.len());
-        let mut atlas_pages = Vec::with_capacity(atlas_handles.len());
-        let mut missing_atlas = false;
-        for handle in &atlas_handles {
-            let Some(page) = atlases.get(handle) else {
-                missing_atlas = true;
-                break;
-            };
-            atlas_datas.push(page.data.clone());
-            atlas_pages.push((
-                page.texture.clone(),
-                UVec2::new(
-                    page.data.width.max(1.0) as u32,
-                    page.data.height.max(1.0) as u32,
-                ),
-            ));
-        }
-        if missing_atlas {
-            warn_waiting(
-                &mut commands,
-                root,
-                state,
-                &request.armature_name,
-                "atlas",
-                hash,
-            );
-            continue;
-        }
-
-        // Asset names are not unique across split files ("Dragon" is used by
-        // Dragon, Dragon_Blend and Surface). Key the factory caches by the
-        // asset handle id so each loaded file is independent. The whole atlas
-        // set is part of the key so two requests with the same skeleton but
-        // different extra pages do not share a registration.
-        let db_key = format!("{}::{:?}", skeleton.data.name, request.skeleton.id());
-        let mut atlas_key = format!("{}::{:?}", atlas.data.name, request.skeleton.id());
-        for handle in &atlas_handles {
-            atlas_key.push_str(&format!("::{:?}", handle.id()));
-        }
-        runtime
+impl Builder<'_> {
+    fn assemble(
+        &mut self,
+        root: Entity,
+        request: &DragonBonesArmature,
+        assets: ResolvedAssets,
+        commands: &mut Commands,
+    ) -> Result<ArmatureIdx, BuildError> {
+        let ResolvedAssets {
+            skeleton,
+            pages,
+            db_key,
+            atlas_key,
+        } = assets;
+        self.runtime
             .factory
             .data_map
             .entry(db_key.clone())
             .or_insert_with(|| Arc::clone(&skeleton.data));
-        let atlas_list = runtime
-            .factory
-            .atlas_map
-            .entry(atlas_key.clone())
-            .or_default();
-        for data in atlas_datas {
-            if !atlas_list.contains(&data) {
-                atlas_list.push(data);
-            }
-        }
-
-        let Some(armature_idx) = runtime.factory.build_armature(
+        let atlas_pages = self.runtime.register_atlas(&atlas_key, &pages);
+        let Some(id) = self.runtime.factory.build_armature(
             &request.armature_name,
             &db_key,
             "",
             &atlas_key,
-            Box::new(BevyArmatureProxy::new(event_queue.clone())),
+            Box::new(BevyArmatureProxy::new(self.queue.clone())),
         ) else {
-            let message = format!(
-                "armature `{}` not found in skeleton {:?}",
-                request.armature_name, request.skeleton
-            );
-            warn!("DragonBones: {message}");
-            runtime.drop_unretained_registration(&db_key, &atlas_key);
-            set_state(
-                &mut commands,
-                root,
-                state,
-                DragonBonesArmaturePhase::Failed { message },
-                hash,
-            );
-            continue;
+            self.runtime
+                .drop_unretained_registration(&db_key, &atlas_key);
+            return Err((
+                DragonBonesLoadErrorKind::Build,
+                format!("could not build armature `{}`", request.armature_name),
+            ));
         };
-
-        let root_clock = runtime.factory.root_clock();
-        if let Err(error) = runtime.factory.attach_armature(root_clock, armature_idx) {
-            warn!("DragonBones: failed to attach armature clock: {error}");
-        }
-
-        {
-            let Some(armature) = runtime
-                .factory
-                .armatures
-                .get_mut(armature_idx.index())
-                .and_then(Option::as_mut)
-            else {
-                continue;
-            };
-            armature.animation.play(request.animation.as_deref(), -1);
-        }
-        // Build already ran advance(0), but the animation was just started;
-        // force one update so the first rendered frame is posed.
-        runtime.factory.advance_one(armature_idx, 0.0);
-
-        let Some(spawned) = spawn_armature_slots(
-            &mut commands,
-            &mut meshes,
-            &mut materials,
-            &mut material_cache,
-            &runtime,
-            root,
-            armature_idx,
-            &atlas_pages,
-        ) else {
-            // `advance_one` above cannot drop the armature.
-            warn!("DragonBones: armature {armature_idx:?} disappeared after build");
-            continue;
+        // No slot assets have been acquired on any of these error paths.
+        let result = self.start_and_spawn(root, id, request, &atlas_pages, commands);
+        let spawned = match result {
+            Ok(slots) => slots,
+            Err(error) => {
+                self.runtime.factory.dispose_armature(id);
+                self.runtime
+                    .drop_unretained_registration(&db_key, &atlas_key);
+                return Err(error);
+            }
         };
-
-        runtime.retain_data(&db_key, &atlas_key);
-        runtime.bindings.insert(
-            armature_idx,
+        self.runtime.retain_data(&db_key, &atlas_key);
+        let state_speeds = ArmatureBinding::initial_speeds(self.runtime.factory.armature(id));
+        self.runtime.bindings.insert(
+            id,
             ArmatureBinding {
                 root,
-                slots: spawned.slot_entities.clone(),
-                meshes: spawned.mesh_handles,
+                instance_id: self.queue.bind(id, root, root),
+                state_speeds,
+                textures_dirty: true,
+                slots: spawned.owned_slots,
                 materials: spawned.material_keys,
                 dynamic_materials: spawned.dynamic_materials,
                 dragon_bones_key: db_key,
-                atlas_sets: HashMap::from([(atlas_key.clone(), atlas_pages.clone())]),
+                atlas_sets: HashMap::from([(atlas_key.clone(), Arc::clone(&atlas_pages))]),
                 extra_registrations: Vec::new(),
                 atlas_key,
                 last_root: None,
@@ -1028,27 +1033,185 @@ fn setup_armatures(
                 last_visible: None,
             },
         );
-        commands.entity(root).insert((
-            DragonBonesInstance {
-                armature: armature_idx,
-                slots: spawned.slot_entities.clone(),
-            },
-            DragonBonesPlaybackState::default(),
-            DragonBonesArmatureState {
-                phase: DragonBonesArmaturePhase::Ready,
-                request_hash: hash,
-            },
-        ));
         spawn_child_armatures(
-            &mut commands,
-            &mut runtime,
-            &mut meshes,
-            &mut materials,
-            &mut material_cache,
-            armature_idx,
+            commands,
+            &mut self.runtime,
+            &mut self.meshes,
+            &mut self.materials,
+            &mut self.material_cache,
+            &mut self.image_pool,
+            &self.queue,
+            id,
             &spawned.slot_entities,
             &atlas_pages,
         );
+        commands.entity(root).insert((
+            DragonBonesInstance {
+                armature: id,
+                slots: spawned.slot_entities,
+            },
+            DragonBonesPlaybackState::default(),
+            DragonBonesAnimationStatus::default(),
+            DragonBonesTextureStatus::default(),
+        ));
+        Ok(id)
+    }
+
+    fn start_and_spawn(
+        &mut self,
+        root: Entity,
+        id: ArmatureIdx,
+        request: &DragonBonesArmature,
+        pages: &AtlasPages,
+        commands: &mut Commands,
+    ) -> Result<SpawnedSlots, BuildError> {
+        let clock = self.runtime.factory.root_clock();
+        self.runtime
+            .factory
+            .attach_armature(clock, id)
+            .map_err(|e| (DragonBonesLoadErrorKind::Clock, e.to_string()))?;
+        let animation = &mut self.runtime.factory.armature_mut(id).animation;
+        if let Some(name) = &request.animation {
+            // Unlike play(Some(name)), play_config cannot return a previous
+            // state on an invalid clip or failed timeline construction.
+            if animation
+                .play_config(&mut dragonbones_core::model::AnimationConfig {
+                    animation: name.clone(),
+                    fade_in_time: 0.,
+                    ..default()
+                })
+                .is_none()
+            {
+                return Err((
+                    DragonBonesLoadErrorKind::Build,
+                    format!("could not start animation `{name}`"),
+                ));
+            }
+        } else {
+            // A skeleton with no default animation is a valid static pose.
+            animation.play(None, -1);
+        }
+        self.runtime.factory.advance_one(id, 0.);
+        spawn_armature_slots(
+            commands,
+            &mut self.meshes,
+            &mut self.materials,
+            &mut self.material_cache,
+            &mut self.image_pool,
+            &self.runtime,
+            root,
+            id,
+            pages,
+        )
+        .ok_or_else(|| {
+            (
+                DragonBonesLoadErrorKind::Build,
+                format!("failed to assemble slots for {id:?}"),
+            )
+        })
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn setup_armatures(
+    mut commands: Commands,
+    mut builder: Builder,
+    assets: BuildAssets,
+    mut ready: MessageWriter<DragonBonesReadyEvent>,
+    mut failed: MessageWriter<DragonBonesLoadFailedEvent>,
+    mut query: Query<(
+        Entity,
+        &DragonBonesArmature,
+        Option<&DragonBonesInstance>,
+        Option<&mut DragonBonesArmatureState>,
+        Option<&DragonBonesExtraAtlases>,
+        Has<DragonBonesRetry>,
+    )>,
+) {
+    for (root, request, instance, state, extras, retry) in &mut query {
+        let hash = request_hash(request, extras);
+        if retry {
+            commands.entity(root).remove::<DragonBonesRetry>();
+            if let Some(instance) = instance {
+                if let Some(binding) = builder.runtime.bindings.get(&instance.armature) {
+                    for (image, _) in binding.atlas_sets.values().flat_map(|set| set.iter()) {
+                        assets.reload_failed(image);
+                    }
+                }
+            } else {
+                assets.reload_failed(&request.skeleton);
+                assets.reload_failed(&request.atlas);
+                for handle in extras.into_iter().flat_map(|pages| &pages.0) {
+                    assets.reload_failed(handle);
+                }
+            }
+        }
+        if instance.is_some() {
+            // The request is a one-shot build descriptor. Ignore later field
+            // changes but warn once per distinct request.
+            if let Some(mut state) = state {
+                if state.request_hash != hash {
+                    warn!(
+                        "DragonBones: changes to DragonBonesArmature `{}` after it was built are ignored (use DragonBonesCommand)",
+                        request.armature_name
+                    );
+                    state.request_hash = hash;
+                }
+                if state.phase != DragonBonesArmaturePhase::Ready {
+                    state.phase = DragonBonesArmaturePhase::Ready;
+                }
+            } else {
+                commands.entity(root).insert(DragonBonesArmatureState {
+                    phase: DragonBonesArmaturePhase::Ready,
+                    request_hash: hash,
+                });
+            }
+            continue;
+        }
+        let previous = state
+            .as_deref()
+            .filter(|s| s.request_hash == hash && !retry);
+        if previous.is_some_and(|s| matches!(s.phase, DragonBonesArmaturePhase::Failed { .. }))
+            && !assets.changed()
+        {
+            continue;
+        }
+        let result = assets.resolve(request, extras).and_then(|resolved| {
+            resolved
+                .map(|data| builder.assemble(root, request, data, &mut commands))
+                .transpose()
+        });
+        let phase = match result {
+            Ok(Some(armature)) => {
+                ready.write(DragonBonesReadyEvent {
+                    entity: root,
+                    armature,
+                });
+                DragonBonesArmaturePhase::Ready
+            }
+            Ok(None) => DragonBonesArmaturePhase::WaitingForAssets,
+            Err((kind, message)) => {
+                if let Some(DragonBonesArmaturePhase::Failed { message: old }) =
+                    previous.map(|state| &state.phase)
+                    && old == &message
+                {
+                    continue;
+                }
+                warn!("DragonBones: {message}");
+                failed.write(DragonBonesLoadFailedEvent {
+                    entity: root,
+                    kind,
+                    message: message.clone(),
+                });
+                DragonBonesArmaturePhase::Failed { message }
+            }
+        };
+        if previous.is_none_or(|s| s.phase != phase) {
+            commands.entity(root).insert(DragonBonesArmatureState {
+                phase,
+                request_hash: hash,
+            });
+        }
     }
 }
 

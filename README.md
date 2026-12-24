@@ -4,7 +4,7 @@
 
 用 Rust 重写 [DragonBones](https://github.com/DragonBones/DragonBonesJS) 运行时核心，并提供 Bevy 2D 适配层。
 
-目标不是做一个简化版，而是**逐项对齐官方 TS 运行时的数值语义**：core 全程 `f64`、arena + 索引、对象生命周期与脏标记按 TS 源码建模；再通过 Bevy 适配层在 Bevy 0.20 中播放龙骨骼动画。
+Core 使用 `f64`、arena 和带代次的状态索引，按官方 TS 运行时对照变换、约束、混合与事件。Bevy 0.20 游戏可以直接通过 ECS 组件、消息和查询接入。
 
 ![DragonBonesRust demo](docs/images/dragonbones-demo.png)
 
@@ -13,8 +13,9 @@
 | 部分 | 状态 |
 |---|---|
 | `dragonbones-core` | 阶段 0–6 已完成：geom/model/parser/runtime/animation/constraints/cache，JSON 与 dbbin 两条数据路径，JS 黄金数据差分 |
-| `dragonbones-bevy` | Bevy 0.20 适配层：资源加载、armature/slot 实体、`GlobalTransform` 直写、image/mesh/蒙皮/FFD、颜色与 offset、z 排序、时间驱动；运行时换装/换显示/换图集、seek/loop/layer/fade、slot tint/visible、armature alpha/flip、child armature 事件、bone attachment、多 atlas、跨骨架 z 分带；despawn → dispose 生命周期、按 atlas 共享材质 + 顶点色 |
-| `dragonbones-demo` | 可运行 demo：启动时自动扫描 `assets/` 下全部 rig，UI 面板中切换 rig 与动画组 |
+| [`dragonbones-bevy`](crates/dragonbones-bevy/README.md) | 装配与错误恢复、播放与混合、ECS 播放状态、事件、世界空间查询、挂点、命中、换装、缓存和渲染 |
+| `dragonbones-demo` | 预览器。扫描素材目录，按选择加载骨架，提供进度条与调试视图 |
+| [`dragonbones-game`](crates/dragonbones-game/README.md) | Signal Yard 可玩示例。只直接依赖 Bevy 和适配层 |
 
 已验证素材：
 
@@ -31,7 +32,7 @@
 > 素材来源、`pvzge_web` 仓库删除后的替代渠道、以及如何再导入更多 rig，见
 > [docs/assets.md](docs/assets.md)。
 
-> 版本：本地开发使用 **Rust 1.99.1**（已固定到 `rust-toolchain.toml`）、**Bevy 0.20.0**。
+> 本地工具链由 [`rust-toolchain.toml`](rust-toolchain.toml) 固定为 **Rust 1.100.1**，适配层使用 **Bevy 0.20.0**。
 >
 > `DragonBonesJS/` 是 git submodule，固定在上游 commit `64b6c69`。只跑
 > `cargo build/test` 不需要它；重新生成黄金数据或对照 TS 源码时需要初始化子模块。
@@ -51,13 +52,26 @@ cargo test --workspace
 # 列出 demo 自动扫描到的 rig（按加载顺序）
 cargo run -p dragonbones-demo -- --list
 
-# 直接运行：加载 assets/ 下全部 rig，默认展示加载顺序第一个
+# 打开预览器，默认展示目录顺序第一个角色
 cargo run -p dragonbones-demo
 
 # 指定初始展示的 rig（只改初始选中项，加载顺序不变）
 cargo run -p dragonbones-demo -- PlantAnimate
 cargo run -p dragonbones-demo -- --demo plant
+
+# 运行可玩关卡
+cargo run --release -p dragonbones-game
 ```
+
+### Signal Yard
+
+![Signal Yard 离屏实机画面](docs/images/signal-yard.png)
+
+在三层平台上躲开巡逻车，朝中继器射击。用 `A` / `D` 移动，`Space` 跳跃，`J` 射击，`C` 或点击角色换装，`F1` 显示骨骼、插槽和包围盒，`R` 重开。
+
+[关卡代码](crates/dragonbones-game/src/level.rs)演示移动时播放上半身攻击、根据帧事件从枪口发射、按世界坐标找最近命中槽。角色状态切换和打断优先级留在游戏层。详见[示例说明](crates/dragonbones-game/README.md)。
+
+### 素材预览器
 
 运行 demo 后是预览器，左侧是动画列表，右侧是 rig 列表，左下是播放控制与进度条：
 
@@ -87,7 +101,8 @@ Surface_P1_4 | Torchwood | Wallnut | ZombossHead | 龙
 crates/
   dragonbones-core/    # 纯逻辑 core：geom/model/parser/armature/animation/factory
   dragonbones-bevy/    # Bevy 0.20 适配层
-  dragonbones-demo/    # Bevy demo
+  dragonbones-demo/    # Bevy 素材预览器
+  dragonbones-game/    # Signal Yard 游戏、独立素材与回归测试
 assets/                # DragonBones 素材，每个 rig 一个目录：assets/<rig>/<rig>_{ske,tex}.json + _tex.png
 testdata/              # JS 参考实现生成的黄金数据
 docs/                  # 需求、阶段指南、模型映射、设计文档
@@ -108,51 +123,24 @@ tools/                 # JS 参考数据/黄金数据生成脚本
 
 ### `dragonbones-bevy`
 
-采用 **B2 方案**：core 已经算好每个 slot 的 `global_transform_matrix`，适配层把它转成 `Affine3A`，在 `PostUpdate` 中直接写 Bevy `GlobalTransform`：
+适配层采用 [B2 方案](docs/design/bevy_skew_transform.md)。Core 计算插槽仿射矩阵，适配层在 Bevy 传播变换之后直接写入 `GlobalTransform`，保留斜切和翻转。蒙皮网格使用骨架空间，普通图片和非蒙皮网格使用插槽变换。
 
-```text
-TransformSystems::Propagate
-  → DragonBonesSystems::SyncTransforms
-  → VisibilitySystems::CalculateBounds / UpdateFrusta / CheckVisibility
-  → render extraction
-```
+| 时机 | 游戏系统应该做什么 |
+|---|---|
+| `Update`，`Setup` 后、`Advance` 前 | 读取 `DragonBonesReadyEvent`，向已就绪的实例发送当帧命令 |
+| `Update`，`Advance` 后 | 读取 `DragonBonesAnimationStatus`、`DragonBonesTextureStatus`、动画事件和错误 |
+| `PostUpdate`，`SyncTransforms` 后 | 通过 `DragonBonesQuery` 读骨骼和槽的世界矩阵，做点选或线段命中 |
+| `PostUpdate`，`SyncAttachments` 后 | 读取枪口、武器或特效挂点的当帧 `GlobalTransform` |
 
-这样：
+表中集合均属于 `DragonBonesSystems`。启动动作时，`play` 沿用素材次数，`play_loop` 无限循环，`play_once` 单次播放，`play_default` 选择默认片段。整数参数中负数继承素材，`0` 表示无限循环，零帧片段统一播放一次。一次性请求装配成功后，通过 `DragonBonesCommand` 控制实例。销毁请求实体会递归回收子骨架、注册和渲染资源。
 
-- skew 不需要顶点烘焙；
-- 标准 `Mesh2d` 的裁剪、排序和 batching 仍然可用；
-- 蒙皮 mesh 在 armature 空间重建顶点，非蒙皮 mesh 使用 slot 局部矩阵；
-- 每帧先比对 armature pose hash + root affine：pose 未变的角色整骨架跳过同步（root 移动时 Bevy 会重写子实体 GT，因此 root 变化仍会触发全量写）。
+- **加载与事件**　Bevy 加载 JSON 骨架及多页图集，Core 也支持 dbbin。装配成功和 PNG 就绪分别报告。事件保留发出实体、角色根实体、片段名、播放身份和原始负载。
+- **播放与外观**　支持定位、调速、分层、分组、骨骼遮罩、权重、淡入淡出、同源及跨骨架换肤、单槽替换和共享图集换页。
+- **渲染**　支持图片、旋转图集、网格、蒙皮、FFD、Surface、嵌套子骨架、颜色乘子与偏移、全局透明度和槽排序。普通材质按图片与混合模式共享，非零颜色偏移使用独立材质。Normal / Add / Multiply / Screen 使用固定混合，其余需要读取目标像素的模式回退到 Normal。
+- **性能**　动画帧缓存、图片网格共享与静止同步跳过分别控制。姿势不变而根节点移动时，只更新必要的世界变换和可见性，复用几何与材质。默认只开启静止同步跳过。
+- **边界**　通用动画状态机、编辑器集成和 GPU 蒙皮仍留待后续。运行时创建或替换子骨架显示目前会报告错误，素材自身的子骨架显示切换受支持。
 
-更多细节见 [crates/dragonbones-bevy/README.md](crates/dragonbones-bevy/README.md)。
-
-## 已实现 / 未完成
-
-已实现：
-
-- `_ske.json` / `_tex.json` / `_tex.png` 资源加载
-- armature root + slot 实体映射；root 实体 despawn 时回收 core arena、skeleton/atlas 注册与 mesh/material 资产
-- image slot、非蒙皮 mesh、蒙皮 weighted mesh、FFD deform
-- 颜色乘子 + global alpha：按 `(atlas, blend)` 共享自定义 `Material2d`，per-slot 颜色写入顶点色（offset 暂忽略）
-- blend mode：Normal / Add / Multiply / Screen 走固定管线混合状态；Overlay 等需要读目标像素的模式暂回退 Normal
-- 按 core 排序结果写 z，使用 Bevy 透明 phase 排序
-- 每帧 O(slots) 的 slot 索引（`SlotIdx` → 顺序映射），不再逐 slot 线性查找
-- armature 级脏标记（pose hash）：静态/暂停的角色跳过全量 slot 同步，可用 `DragonBonesSyncConfig` 关闭
-- 动画事件（start / complete / loopComplete / frameEvent / soundEvent …）转发为 Bevy `Message`：`DragonBonesEvent`
-- 运行时动画命令 API：`DragonBonesCommand` message 支持 play / play_config（fade、起始位置、速度、播放次数）/ stop / pause / resume / set_speed，命令在当帧 advance 之前生效
-- `rotated: true` 图集区域（内容宽高互换 + UV 旋转，对齐 Phaser/Cocos 参考适配器）
-- Surface mesh 逐顶点变形（父骨为 Surface 的 mesh display，按 Surface 分片仿射矩阵 warp）
-- child armature 子骨架 display（嵌套 root 实体、随父 slot 世界矩阵、可见性沿父链、despawn 递归回收）
-- Bevy UI 动画列表 + 键盘切换
-- 29 个素材：全部通过 `assets_smoke`（解析/装配/推进）与 `ir_binary`（对官方 TS 运行时
-  `data.binary` 字节对拍）；27 个 demo 入口中，原 6 个已目视验证，新增 21 个 PvZGE 素材已接入 demo
-
-待做（后续打磨）：
-
-- 动画状态机（layer / group / transition / priority）与运行中 seek
-- Overlay / Darken / Lighten 等需要读渲染目标的 blend mode（当前回退 Normal）
-- 替换贴图 / replace skin 换装
-- 合批 / GPU skinning 等性能优化
+[适配层接入说明](crates/dragonbones-bevy/README.md)覆盖完整示例、错误处理、调度和性能选项。升级现有调用请参照[兼容迁移](docs/design/bevy_public_api_review.md#migration)。
 
 ## 测试与参考数据
 
@@ -186,6 +174,10 @@ cargo bench -p dragonbones-bevy   # 1/10/100 armature 的 sync（静态 vs 动�
 - [TS → Rust 模型映射](docs/model_mapping.md)
 - [阶段 0](docs/guide/00-stage0.md) / [1](docs/guide/01-stage1.md) / [2](docs/guide/02-stage2.md) / [3](docs/guide/03-stage3.md) / [4](docs/guide/04-stage4.md) / [5](docs/guide/05-stage5.md) / [6](docs/guide/06-stage6.md)
 - [Bevy skew/适配设计调研](docs/design/bevy_skew_transform.md)
+- [动画帧缓存、骨骼遮罩与 Bevy 同步优化方案](docs/design/animation_cache_mask_sync.md)
+- [Bevy 图片网格共享与运行时性能优化实施计划](docs/design/bevy_mesh_sharing_and_runtime_optimization.md)
+- [Core 与 Bevy 第二轮性能评估及修复复测](docs/design/core_bevy_followup_review.md)
+- [Bevy 适配层公开 API 评审、实施与迁移](docs/design/bevy_public_api_review.md)
 - [性能与产品优化路线图](docs/optimization-roadmap.md)
 - [Bevy 适配层 README](crates/dragonbones-bevy/README.md)
 

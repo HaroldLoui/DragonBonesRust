@@ -7,6 +7,8 @@
 //! - `parse`: 一次 `serde_json::from_str` + `ObjectDataParser` 全量解析；
 //! - `build`: 一次 `build_armature` + `parse_texture_atlas_data`；
 //! - `advance/frame`: 稳态下 `BaseFactory::advance_time(1/60)` 每帧的分配次数/字节；
+//! - `cache24_live_B` 记录开启缓存和预热 600 帧期间的堆申请净增量。
+//! - 遮罩测试分别计数重复添加、单骨切换两帧、清空后重新添加子树。
 //! - `load_all`: 29 套 assets 全量解析（demo 启动路径）。
 
 mod common;
@@ -115,6 +117,44 @@ fn measure_advance(rig: &common::Rig, frames: usize) -> (usize, usize, f64) {
     (allocs, bytes, elapsed)
 }
 
+// The cold sample includes the first evaluation that creates the timeline axes.
+// Keep the cache initialization and warm-up separate from steady-state counts.
+fn measure_playback(rig: &common::Rig, nested: bool) -> (usize, usize, isize) {
+    let (mut factory, idx) = common::build_fixture(rig);
+    let root = factory.root_clock();
+    let clock = if nested {
+        let child = factory.create_clock(0.0);
+        factory.attach_clock(root, child).unwrap();
+        child
+    } else {
+        root
+    };
+    factory.attach_armature(clock, idx).unwrap();
+    let (cold, _) = measure(|| {
+        factory
+            .armature_mut(idx)
+            .animation
+            .goto_and_play_by_time(rig.spec.animation, 0.0, 0)
+            .unwrap();
+        factory.advance_time(DT);
+    });
+    reset();
+    if !nested {
+        factory.set_armature_cache_frame_rate(idx, 24.0);
+    }
+    let mut advance = || {
+        for _ in 0..600 {
+            factory.advance_time(DT);
+        }
+    };
+    advance();
+    let live =
+        ALLOC_BYTES.load(Ordering::Relaxed) as isize - FREED_BYTES.load(Ordering::Relaxed) as isize;
+    let (warm, _) = measure(advance);
+    std::hint::black_box(&factory);
+    (cold, warm, live)
+}
+
 // Subtract deallocations over this interval to measure live requested heap
 // bytes. Asset parsing and dynamic allocator overhead are outside the metric.
 fn active_bytes_per_instance(rig: &common::Rig) -> usize {
@@ -172,6 +212,30 @@ fn main() {
             adv_b,
             elapsed * 1e6 / 600.0,
             active_bytes_per_instance(&rig)
+        );
+    }
+
+    println!("\n== playback allocations (cold start, then 600 warm frames) ==");
+    for spec in common::RIGS {
+        let rig = common::load_rig(spec);
+        let (first, cached, live) = measure_playback(&rig, false);
+        let (_, nested, _) = measure_playback(&rig, true);
+        println!(
+            "{:<14} play+first={first}   cache24/600={cached}   cache24_live_B={live}   nested_clock/600={nested}",
+            spec.name
+        );
+    }
+
+    println!("\n== mask allocations per operation (toggle includes two ticks) ==");
+    for spec in common::RIGS {
+        let mut playback = common::MaskPlayback::new(&common::load_rig(spec));
+        playback.toggle();
+        let (repeat, _) = measure(|| playback.readd());
+        let (toggle, _) = measure(|| playback.toggle());
+        let (rebuild, _) = measure(|| playback.rebuild());
+        println!(
+            "{:<14} repeat_add={repeat}   toggle={toggle}   rebuild={rebuild}",
+            spec.name
         );
     }
 

@@ -3,7 +3,7 @@
 //! 字段 + 事件名常量 + `actionDataToInstance`（Slot 子骨架接线、工厂 defaultActions、
 //! Armature action 队列三处调用）。阶段 5 起事件由 `BaseFactory` 的 `VecDeque`
 //! 派发后立即 drop（D-5.3）；`Default` 即 TS `_onClear` 复位态。
-//! `animationState` 字段继续按 D-4.20 省略（core/golden 不读）。
+//! `animationState` 在入队前快照为片段名与带代次的状态身份。
 //!
 //! D-4.20 扩充一句：`action_data` 存 `ActionData` **克隆**（TS 存引用，Rust data 层
 //! 不可变 → 值语义克隆）之外，另设 `bone_name` / `slot_name` **冗余名字字段**——
@@ -12,6 +12,9 @@
 //! 无从反解名字，Slot/Bone 不在事件对象可达范围内）。两字段随索引一并解析填充、
 //! 解析失败为 None，`_onClear` 复位 None（`Default` 同值）。
 
+use std::sync::Arc;
+
+use crate::animation::{AnimationState, StateId};
 use crate::armature::{ArmatureIdx, Bone, BoneIdx, Slot, SlotIdx};
 use crate::core::enums::ActionType;
 use crate::model::{ActionData, UserData};
@@ -20,7 +23,7 @@ use crate::model::{ActionData, UserData};
 ///
 /// TS 的 `bone: Bone | null` / `slot: Slot | null` 是对象引用；Rust 用
 /// **本骨架内索引**（事件消费方经 `armature` + 索引解析，与 D-3.2 同法）。
-/// `animationState` 字段阶段 4/5 再补（类型尚未存在）。
+/// 事件可在发出它的状态释放后才被消费，因此不保存对状态的借用。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EventObject {
     /// 对齐 `time`（EventObject.ts:174），`_onClear` = 0.0。
@@ -32,6 +35,10 @@ pub struct EventObject {
     pub name: String,
     /// 对齐 `armature`（EventObject.ts:209），`_onClear` = null。
     pub armature: Option<ArmatureIdx>,
+    /// Clip that produced this event, independent of the frame event's `name`.
+    pub animation_name: Option<Arc<str>>,
+    /// State identity at emission, scoped to the emitting armature.
+    pub state_id: Option<StateId>,
     /// 对齐 `bone`（EventObject.ts:222），`_onClear` = null。
     pub bone: Option<BoneIdx>,
     /// 对齐 `slot`（EventObject.ts:235），`_onClear` = null。
@@ -49,10 +56,17 @@ pub struct EventObject {
     pub action_data: Option<ActionData>,
     /// 对齐 `data: UserData | null`（EventObject.ts:268），`_onClear` = null。
     pub data: Option<Box<UserData>>,
-    // Deliberately omitted per F4.27: TS writes this reference but core/golden never reads it.
 }
 
 impl EventObject {
+    pub(crate) fn from_state(state: &AnimationState) -> Self {
+        Self {
+            animation_name: Some(Arc::from(state.animation_name.as_str())),
+            state_id: state.id,
+            ..Self::default()
+        }
+    }
+
     /// 事件名常量（EventObject.ts:46-134，值即 TS 字符串字面量）。
     pub const START: &'static str = "start";
     pub const LOOP_COMPLETE: &'static str = "loopComplete";

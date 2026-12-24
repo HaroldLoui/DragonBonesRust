@@ -38,8 +38,8 @@ pub(crate) fn update(timeline: &mut TimelineInstance, context: &mut AnimationUpd
         // Official reads `_currentA/_currentB`, which are only refreshed on
         // tween arrivals (`TimelineState.ts:971-972` + `BaseTimelineState.ts:447-468`).
         // On non-tween frames this deliberately keeps the stale tween value.
-        constraint.bend_positive = timeline.current_values.first().copied().unwrap_or(0.0) > 0.0;
-        constraint.weight = timeline.current_values.get(1).copied().unwrap_or(0.0);
+        constraint.bend_positive = timeline.current_values().first().copied().unwrap_or(0.0) > 0.0;
+        constraint.weight = timeline.current_values().get(1).copied().unwrap_or(0.0);
     }
     constraint.invalid_update(context.bones);
     timeline.base.dirty = false;
@@ -98,7 +98,7 @@ mod tests {
             timeline.update_values(0.0, 1, 3, Some(action_time(0.5, TimelinePlayState::Play))),
             Some((true, true))
         );
-        assert_eq!(timeline.results, vec![0.005, 0.65]);
+        assert_eq!(timeline.results(), vec![0.005, 0.65]);
         fixture.with_context(|context| update(&mut timeline, context));
         assert!(fixture.constraints[0].bend_positive);
         assert_eq!(fixture.constraints[0].weight, 0.5);
@@ -109,7 +109,7 @@ mod tests {
             timeline.update_values(0.0, 1, 3, Some(action_time(1.0, TimelinePlayState::Play))),
             Some((true, true))
         );
-        assert_eq!(timeline.results, vec![0.0, 0.8]);
+        assert_eq!(timeline.results(), vec![0.0, 0.8]);
         fixture.with_context(|context| update(&mut timeline, context));
         assert!(fixture.constraints[0].bend_positive);
         assert_eq!(fixture.constraints[0].weight, 0.5);

@@ -94,8 +94,31 @@ fn material_offset(app: &App, slot: Entity) -> Vec4 {
 
 #[test]
 fn color_offset_uses_a_per_slot_material_and_clears_back_to_shared() {
+    for share in [false, true] {
+        check_color_offset(share);
+    }
+}
+
+fn check_color_offset(share: bool) {
     let mut app = test_app();
-    let (_root, armature, slot_entity) = spawn_dragon(&mut app);
+    app.world_mut()
+        .get_non_send_mut::<DragonBonesRuntime>()
+        .unwrap()
+        .share_image_meshes = share;
+    let (root, armature, slot_entity) = spawn_dragon(&mut app);
+    let request = app
+        .world()
+        .get::<DragonBonesArmature>(root)
+        .unwrap()
+        .clone();
+    let peer = app.world_mut().spawn(request).id();
+    app.update();
+    let peer_slot = app.world().get::<DragonBonesInstance>(peer).unwrap().slots[0];
+    let original = app.world().get::<Mesh2d>(slot_entity).unwrap().0.id();
+    assert_eq!(
+        original == app.world().get::<Mesh2d>(peer_slot).unwrap().0.id(),
+        share
+    );
     let _ = app.world().get::<DragonBonesSlot>(slot_entity).unwrap();
     assert_eq!(material_offset(&app, slot_entity), Vec4::ZERO);
 
@@ -114,6 +137,11 @@ fn color_offset_uses_a_per_slot_material_and_clears_back_to_shared() {
         slot.color_transform.alpha_offset = 0.25;
     }
     app.update();
+    assert_eq!(material_offset(&app, peer_slot), Vec4::ZERO);
+    assert_eq!(
+        app.world().get::<Mesh2d>(slot_entity).unwrap().0.id(),
+        original
+    );
     let offset = material_offset(&app, slot_entity);
     assert!(
         (offset.x - 0.5).abs() < 1e-6 && (offset.w - 0.25).abs() < 1e-6,

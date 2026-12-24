@@ -66,7 +66,8 @@ impl Default for AnimationConfig {
 impl AnimationConfig {
     /// 对齐 `AnimationConfig.clear`（即 `_onClear`）。
     pub fn clear(&mut self) {
-        *self = Self::default();
+        // clone_from in copy_from reuses the existing string and mask allocations.
+        self.copy_from(&Self::default());
     }
 
     /// 对齐 `AnimationConfig.copyFrom`。

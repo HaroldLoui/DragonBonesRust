@@ -1,22 +1,23 @@
 //! AnimationState timeline construction and target refresh.
 
-use std::collections::HashSet;
+use std::sync::Arc;
 
 use crate::animation::AnimationUpdateCtx;
 use crate::animation::animation_state::{AnimationState, TimelineDirty, TimelineGroup};
-use crate::animation::blend_state::{BlendStateKey, BlendStateKind, BlendStates};
+use crate::animation::blend_state::{BlendStateKind, BlendTable, bind_blend};
+use crate::animation::bone_mask::TargetStatus;
 use crate::animation::timeline_states::{
     AnimationTimelineSource, TimelineInstance, TimelineTarget,
 };
 use crate::armature::bone::BoneRuntime;
-use crate::armature::{Bone, BoneIdx, Slot, SlotIdx};
+use crate::armature::{Bone, Slot};
 use crate::core::enums::{TimelineType, binary_offset};
 use crate::model::{AnimationData, ArmatureData, TimelineData};
 
 pub(crate) fn rebuild(
     state: &mut AnimationState,
     context: &mut AnimationUpdateCtx<'_>,
-    blend_states: &mut BlendStates,
+    blend_states: &mut BlendTable,
 ) {
     let Some(source) = state
         .action_timeline
@@ -52,7 +53,6 @@ pub(crate) fn rebuild(
     state.slot_timelines.clear();
     state.slot_blend_timelines.clear();
     state.constraint_timelines.clear();
-    state.pose_timeline_ids.clear();
 
     for constraint in context.constraints.iter() {
         match animation_data.get_constraint_timelines(&constraint.name) {
@@ -134,9 +134,9 @@ pub(crate) fn rebuild(
 #[allow(clippy::too_many_arguments)]
 fn create_bone_axes(
     state: &mut AnimationState,
-    source: &AnimationTimelineSource,
+    source: &Arc<AnimationTimelineSource>,
     host_data: &ArmatureData,
-    blend_states: &mut BlendStates,
+    blend_states: &mut BlendTable,
     animation_data: &AnimationData,
     bone: &Bone,
 ) {
@@ -156,8 +156,7 @@ fn create_bone_axes(
                     TimelineType::Surface => (TimelineGroup::BoneBlend, BlendStateKind::Surface),
                     _ => continue,
                 };
-                let key = blend_key(kind, &bone.bone_name);
-                blend_states.entry(key.clone()).or_default();
+                let index = bind_blend(blend_states, kind, &bone.bone_name);
                 push_axis(
                     state,
                     source,
@@ -165,7 +164,7 @@ fn create_bone_axes(
                     group,
                     timeline.timeline_type,
                     TimelineTarget::Bone(bone.idx),
-                    Some(key),
+                    Some(index),
                     Some(timeline),
                     None,
                     None,
@@ -188,8 +187,7 @@ fn create_bone_axes(
                     Some(surface.deform_vertices.len()),
                 ),
             };
-            let key = blend_key(kind, &bone.bone_name);
-            blend_states.entry(key.clone()).or_default();
+            let index = bind_blend(blend_states, kind, &bone.bone_name);
             push_axis(
                 state,
                 source,
@@ -197,7 +195,7 @@ fn create_bone_axes(
                 group,
                 timeline_type,
                 TimelineTarget::Bone(bone.idx),
-                Some(key),
+                Some(index),
                 None,
                 None,
                 deform_count,
@@ -212,9 +210,9 @@ fn create_bone_axes(
 #[allow(clippy::too_many_arguments)]
 fn create_slot_axes(
     state: &mut AnimationState,
-    source: &AnimationTimelineSource,
+    source: &Arc<AnimationTimelineSource>,
     host_data: &ArmatureData,
-    blend_states: &mut BlendStates,
+    blend_states: &mut BlendTable,
     animation_data: &AnimationData,
     slot: &mut Slot,
 ) {
@@ -262,8 +260,7 @@ fn create_slot_axes(
                     } else {
                         BlendStateKind::SlotAlpha
                     };
-                    let key = blend_key(kind, &slot.slot_name);
-                    blend_states.entry(key.clone()).or_default();
+                    let index = bind_blend(blend_states, kind, &slot.slot_name);
                     push_axis(
                         state,
                         source,
@@ -271,7 +268,7 @@ fn create_slot_axes(
                         TimelineGroup::SlotBlend,
                         timeline.timeline_type,
                         TimelineTarget::Slot(slot.idx),
-                        Some(key),
+                        Some(index),
                         Some(timeline),
                         None,
                         None,
@@ -302,8 +299,7 @@ fn create_slot_axes(
                         .raw_display_data
                         .as_ref()
                         .map_or(slot.slot_name.as_str(), |display| display.name.as_str());
-                    let key = blend_key(BlendStateKind::SlotDeform, display_name);
-                    blend_states.entry(key.clone()).or_default();
+                    let index = bind_blend(blend_states, BlendStateKind::SlotDeform, display_name);
                     push_axis(
                         state,
                         source,
@@ -311,7 +307,7 @@ fn create_slot_axes(
                         TimelineGroup::SlotBlend,
                         TimelineType::SlotDeform,
                         TimelineTarget::Slot(slot.idx),
-                        Some(key),
+                        Some(index),
                         Some(timeline),
                         Some(display_index),
                         None,
@@ -368,8 +364,7 @@ fn create_slot_axes(
         }
         // Pose branch keys by `slot.name` (AnimationState.ts:639); only
         // the animated branch above uses `rawDisplayData.name` (:585).
-        let key = blend_key(BlendStateKind::SlotDeform, &slot.slot_name);
-        blend_states.entry(key.clone()).or_default();
+        let index = bind_blend(blend_states, BlendStateKind::SlotDeform, &slot.slot_name);
         push_axis(
             state,
             source,
@@ -377,7 +372,7 @@ fn create_slot_axes(
             TimelineGroup::SlotBlend,
             TimelineType::SlotDeform,
             TimelineTarget::Slot(slot.idx),
-            Some(key),
+            Some(index),
             None,
             Some(display_index),
             Some(frame.deform_vertices.len()),
@@ -394,106 +389,75 @@ fn create_slot_axes(
 fn refresh_targets(
     state: &mut AnimationState,
     context: &mut AnimationUpdateCtx<'_>,
-    blend_states: &mut BlendStates,
-    source: &AnimationTimelineSource,
+    blend_states: &mut BlendTable,
+    source: &Arc<AnimationTimelineSource>,
     animation_data: &AnimationData,
     host_data: &ArmatureData,
 ) {
-    let active_bones: HashSet<BoneIdx> = context
-        .bones
-        .iter()
-        .filter(|bone| state.contains_bone_mask(&bone.bone_name))
-        .map(|bone| bone.idx)
-        .collect();
-    let active_slots: HashSet<SlotIdx> = context
-        .slots
-        .iter()
-        .filter(|slot| {
-            context
-                .bones
-                .get(slot.parent.index())
-                .is_some_and(|bone| state.contains_bone_mask(&bone.bone_name))
-        })
-        .map(|slot| slot.idx)
-        .collect();
+    use TargetStatus::{Inactive, Missing, Present};
 
-    state
-        .bone_timelines
-        .retain(|timeline| match timeline.target {
-            TimelineTarget::Bone(idx) => active_bones.contains(&idx),
-            _ => true,
-        });
-    state
-        .bone_blend_timelines
-        .retain(|timeline| match timeline.target {
-            TimelineTarget::Bone(idx) => active_bones.contains(&idx),
-            _ => true,
-        });
-    state
-        .slot_timelines
-        .retain(|timeline| match timeline.target {
-            TimelineTarget::Slot(idx) => active_slots.contains(&idx),
-            _ => true,
-        });
-    state
-        .slot_blend_timelines
-        .retain(|timeline| match timeline.target {
-            TimelineTarget::Slot(idx) => active_slots.contains(&idx),
-            _ => true,
-        });
+    // Tables use stable bone/slot IDs. Draw order only controls the order in
+    // which newly activated slot axes are appended.
+    let mut targets = std::mem::take(state.bone_mask.target_scratch());
+    targets.clear();
+    targets.resize(context.bones.len() + context.slots.len(), Inactive);
+    let (bones, slots) = targets.split_at_mut(context.bones.len());
+    for bone in context.bones.iter() {
+        if state.contains_bone_mask(&bone.bone_name) {
+            bones[bone.idx.index()] = Missing;
+        }
+    }
+    for slot in context.slots.iter() {
+        if bones.get(slot.parent.index()) == Some(&Missing) {
+            slots[slot.idx.index()] = Missing;
+        }
+    }
 
-    let live_ids: HashSet<u32> = state
-        .bone_timelines
-        .iter()
-        .chain(state.bone_blend_timelines.iter())
-        .chain(state.slot_timelines.iter())
-        .chain(state.slot_blend_timelines.iter())
-        .chain(state.constraint_timelines.iter())
-        .chain(state.animation_timelines.iter())
-        .map(|timeline| timeline.id)
-        .collect();
-    state
-        .pose_timeline_ids
-        .retain(|timeline_id| live_ids.contains(timeline_id));
+    // Mark each target while retaining *all* axes in their existing order.
+    // This preserves their playback cursors and adjacent axes' blend budget.
+    let mut retain = |axis: &TimelineInstance| {
+        let status = match axis.target {
+            TimelineTarget::Bone(id) => bones.get_mut(id.index()),
+            TimelineTarget::Slot(id) => slots.get_mut(id.index()),
+            _ => return true,
+        };
+        if let Some(status) = status
+            && *status != Inactive
+        {
+            *status = Present;
+            true
+        } else {
+            false
+        }
+    };
+    state.bone_timelines.retain(&mut retain);
+    state.bone_blend_timelines.retain(&mut retain);
+    state.slot_timelines.retain(&mut retain);
+    state.slot_blend_timelines.retain(&mut retain);
 
     for bone in context.bones.iter() {
-        if active_bones.contains(&bone.idx) && !bone_has_timeline(state, bone.idx) {
+        if bones[bone.idx.index()] == Missing {
             create_bone_axes(state, source, host_data, blend_states, animation_data, bone);
         }
     }
     for id in context.draw_order {
-        let slot = &mut context.slots[id.index()];
-        if active_slots.contains(&slot.idx) && !slot_has_timeline(state, slot.idx) {
+        if slots[id.index()] == Missing {
+            let slot = &mut context.slots[id.index()];
             create_slot_axes(state, source, host_data, blend_states, animation_data, slot);
         }
     }
-}
-
-fn bone_has_timeline(state: &AnimationState, idx: BoneIdx) -> bool {
-    state
-        .bone_timelines
-        .iter()
-        .chain(state.bone_blend_timelines.iter())
-        .any(|timeline| timeline.target == TimelineTarget::Bone(idx))
-}
-
-fn slot_has_timeline(state: &AnimationState, idx: SlotIdx) -> bool {
-    state
-        .slot_timelines
-        .iter()
-        .chain(state.slot_blend_timelines.iter())
-        .any(|timeline| timeline.target == TimelineTarget::Slot(idx))
+    *state.bone_mask.target_scratch() = targets;
 }
 
 #[allow(clippy::too_many_arguments)]
 fn push_axis(
     state: &mut AnimationState,
-    source: &AnimationTimelineSource,
+    source: &Arc<AnimationTimelineSource>,
     host_data: &ArmatureData,
     group: TimelineGroup,
     timeline_type: TimelineType,
     target: TimelineTarget,
-    blend_key: Option<BlendStateKey>,
+    blend_index: Option<usize>,
     timeline_data: Option<&TimelineData>,
     display_frame: Option<usize>,
     deform_count: Option<usize>,
@@ -502,7 +466,7 @@ fn push_axis(
     let Some(mut timeline) = TimelineInstance::new(
         timeline_type,
         target,
-        blend_key,
+        blend_index,
         timeline_data.cloned(),
         source.clone(),
         state,
@@ -515,13 +479,6 @@ fn push_axis(
         timeline.deform_count = count;
     }
     state.push_timeline(group, timeline, is_pose);
-}
-
-fn blend_key(kind: BlendStateKind, target_name: &str) -> BlendStateKey {
-    BlendStateKey {
-        kind,
-        target_name: target_name.into(),
-    }
 }
 
 fn deform_geometry_offset(
@@ -553,7 +510,7 @@ fn deform_geometry_offset(
 mod tests {
     use super::rebuild;
     use crate::animation::animation_state::{AnimationState, TimelineDirty};
-    use crate::animation::blend_state::BlendStates;
+    use crate::animation::blend_state::BlendTable;
     use crate::animation::timeline_states::TimelineTarget;
     use crate::animation::timeline_states::test_support::{
         ARMATURE, CtxFixture, empty_data, make_state, make_timeline,
@@ -588,28 +545,82 @@ mod tests {
         // AnimationState.ts:822-828: only dirty==2 runs `_updateTimelines`.
         let data = empty_data();
         let mut state = state_with_action(&data, false);
-        let constraint_timeline = make_timeline(
+        let mut constraint_timeline = make_timeline(
             &data,
             &state,
             TimelineType::IKConstraint,
             TimelineTarget::Constraint(ConstraintIdx(0)),
             None,
         );
-        let timeline_id = constraint_timeline.id;
+        constraint_timeline.base.current_time = 0.375;
         state.constraint_timelines.push(constraint_timeline);
         state.timeline_dirty = TimelineDirty::RefreshTargets;
 
         let mut fixture = CtxFixture::new(host(&data));
-        let mut blend_states = BlendStates::default();
+        let mut blend_states = BlendTable::default();
         fixture.with_context(|context| rebuild(&mut state, context, &mut blend_states));
         assert_eq!(state.constraint_timelines.len(), 1);
-        assert_eq!(state.constraint_timelines[0].id, timeline_id);
+        assert_eq!(state.constraint_timelines[0].base.current_time, 0.375);
         assert_eq!(state.timeline_dirty, TimelineDirty::Clean);
 
         state.timeline_dirty = TimelineDirty::RebuildAll;
         fixture.with_context(|context| rebuild(&mut state, context, &mut blend_states));
         // No constraint data and no resetToPose pose axis.
         assert!(state.constraint_timelines.is_empty());
+    }
+
+    #[test]
+    fn mask_refresh_retains_cursors_then_appends_new_slots_in_draw_order() {
+        let data = empty_data();
+        let mut state = state_with_action(&data, true);
+        let mut fixture = CtxFixture::new(host(&data));
+        for i in 0..3 {
+            fixture.bones.push(Bone {
+                idx: BoneIdx(i),
+                bone_name: format!("bone{i}"),
+                ..Bone::default()
+            });
+            fixture.slots.push(Slot {
+                idx: SlotIdx(i),
+                slot_name: format!("slot{i}"),
+                parent: BoneIdx(i),
+                ..Slot::default()
+            });
+        }
+        let mut blends = BlendTable::default();
+        fixture.with_context(|ctx| rebuild(&mut state, ctx, &mut blends));
+        // Simulate multiple adjacent axes on one target.
+        state
+            .bone_timelines
+            .insert(1, state.bone_timelines[0].clone());
+        state.bone_timelines[0].base.current_time = 0.25;
+        state.bone_timelines[1].base.current_time = 0.5;
+        state.slot_timelines[0].base.current_time = 0.75;
+        state.action_timeline.as_mut().unwrap().base.current_time = 0.375;
+
+        state.add_bone_mask("bone0", false, &fixture.bones);
+        fixture.with_context(|ctx| rebuild(&mut state, ctx, &mut blends));
+        assert_eq!(state.bone_timelines.len(), 2);
+        assert!(
+            state
+                .slot_timelines
+                .iter()
+                .all(|t| t.target == TimelineTarget::Slot(SlotIdx(0)))
+        );
+
+        state.remove_all_bone_mask();
+        fixture.with_context(|ctx| {
+            ctx.draw_order = &[SlotIdx(2), SlotIdx(1), SlotIdx(0)];
+            rebuild(&mut state, ctx, &mut blends);
+        });
+        assert_eq!(state.bone_timelines.len(), 4);
+        assert_eq!(state.bone_timelines[0].base.current_time, 0.25);
+        assert_eq!(state.bone_timelines[1].base.current_time, 0.5);
+        assert_eq!(state.slot_timelines[0].base.current_time, 0.75);
+        assert_eq!(state.action_timeline.unwrap().base.current_time, 0.375);
+        let mut targets: Vec<_> = state.slot_timelines.iter().map(|t| t.target).collect();
+        targets.dedup();
+        assert_eq!(targets, [0, 2, 1].map(|i| TimelineTarget::Slot(SlotIdx(i))));
     }
 
     #[test]
@@ -646,7 +657,7 @@ mod tests {
             ..Slot::default()
         });
 
-        let mut blend_states = BlendStates::default();
+        let mut blend_states = BlendTable::default();
         fixture.with_context(|context| rebuild(&mut state, context, &mut blend_states));
 
         let deform = state
@@ -656,7 +667,10 @@ mod tests {
             .expect("pose deform axis");
         assert!(deform.is_pose);
         assert_eq!(
-            deform.blend_key.as_ref().map(|key| &*key.target_name),
+            deform
+                .blend_index
+                .and_then(|index| blend_states.get_index(index))
+                .map(|(key, _)| key.target_name.as_ref()),
             Some("slot")
         );
         // The animation name also anchors the pose display/color axes.

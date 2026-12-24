@@ -4,7 +4,7 @@
 //! 1. 字段全集 + `Default`（逐行对齐 `_onClear`，Bone.ts:92-107 + super）；
 //! 2. [`Bone::init`]（TS:345-361）——幂等 guard、按名解析父骨、D-3.3 缓存；
 //! 3. [`Bone::update`]（TS:365-441）——四分支脏标记机（含 Surface 覆盖的分派）；
-//! 4. [`Bone::update_global_transform_matrix`]（TS:109-330）——offsetMode 三分支 +
+//! 4. `Bone::update_global_transform_matrix`（TS:109-330）——offsetMode 三分支 +
 //!    inherit 大分支的两条数学路径，全阶段最关键 220 行；
 //! 5. [`BoneRuntime`]——普通骨/Surface 的运行时载荷枚举（指南任务 4 形态），
 //!    Surface 载荷与算法体在 `surface.rs`。
@@ -181,6 +181,21 @@ impl Bone {
     /// `bone_name` 非空判定（`BoneData.name` 的缓存，`on_clear` 清空；与 `_boneData`
     /// 同生同灭）。
     pub fn init(&mut self, bone_data: &BoneData, armature: ArmatureIdx, existing_bones: &[Bone]) {
+        let parent = bone_data
+            .parent
+            .as_deref()
+            .and_then(|name| existing_bones.iter().position(|b| b.bone_name == name))
+            .map(|i| BoneIdx(i as u32));
+        self.init_resolved(bone_data, armature, existing_bones, parent);
+    }
+
+    pub(crate) fn init_resolved(
+        &mut self,
+        bone_data: &BoneData,
+        armature: ArmatureIdx,
+        existing_bones: &[Bone],
+        parent: Option<BoneIdx>,
+    ) {
         if !self.bone_name.is_empty() {
             // :346-348 已 init 过直接返回
             return;
@@ -190,25 +205,16 @@ impl Bone {
         self.base.armature = Some(armature); // :351
         self.alpha = bone_data.alpha; // :352 ← alpha 来自 BoneData.alpha
 
-        // :354-356 按名解析父骨（TS `armature.getBone`，Armature.ts:589 线性遍历）
-        if let Some(parent_name) = &bone_data.parent {
-            if let Some(parent_idx) = existing_bones
-                .iter()
-                .position(|bone| bone.bone_name == *parent_name)
-            {
-                self.parent = Some(BoneIdx(parent_idx as u32));
-            } else {
-                // F3.2：`_buildBones` 按 sortedBones 拓扑序创建（BaseFactory.ts:168-173）
-                // → 父骨必已 push 在场；找不到 = 数据或调用序错误 → 告警后按根骨处理。
-                log::warn!(
-                    "bone {}: parent bone '{}' not found in existing bones (Bone.ts:355)",
-                    self.bone_name,
-                    parent_name
-                );
-                self.parent = None;
-            }
+        if let Some(parent_name) = &bone_data.parent
+            && parent.is_none()
+        {
+            log::warn!(
+                "bone {}: parent bone '{}' not found in existing bones (Bone.ts:355)",
+                self.bone_name,
+                parent_name
+            );
         }
-
+        self.parent = parent;
         // :358 `_addBone(this)` → Rust 刻意差异：init 不 push，只预置下标（见方法文档）
         self.idx = BoneIdx(existing_bones.len() as u32);
 
@@ -859,7 +865,7 @@ impl Bone {
     ///
     /// 调用链（阶段 3 收口，F3.1 已证伪「无约束」）：`Constraint::update` →
     /// `_root.updateByConstraint()`（Constraint.ts:207）——root 祖先区间
-    /// `[0, root)` 单切片可构造 → 走本签名；链骨走 [`Self::update_by_constraint_resolved`]。
+    /// `[0, root)` 单切片可构造 → 走本签名；链骨走 `Self::update_by_constraint_resolved`。
     ///
     /// `flip_*` 与 [`Self::update`] 同义（:450 的 `_updateGlobalTransformMatrix(true)`
     /// 读 armature flip，参数化下传）。

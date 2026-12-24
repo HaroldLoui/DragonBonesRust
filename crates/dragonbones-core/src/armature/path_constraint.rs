@@ -33,6 +33,7 @@ pub struct PathConstraint {
     positions: Vec<f64>,
     bone_lengths: Vec<f64>,
     path_global_vertices: Vec<f64>,
+    curve_lengths: Vec<f64>,
     segments: [f64; 10],
 }
 
@@ -106,6 +107,7 @@ impl PathConstraint {
             positions: Vec::new(),
             bone_lengths: Vec::new(),
             path_global_vertices: Vec::new(),
+            curve_lengths: Vec::new(),
             segments: [0.0; 10],
         })
     }
@@ -126,7 +128,7 @@ impl PathConstraint {
         let slot_pos = self.path_slot.index();
         let Some(geometry) = slots
             .get(slot_pos)
-            .and_then(|slot| slot.geometry_data.clone())
+            .and_then(|slot| slot.geometry_data.as_ref())
         else {
             return;
         };
@@ -145,13 +147,10 @@ impl PathConstraint {
         else {
             return;
         };
-        let closed = *closed;
-        let constant_speed = *constant_speed;
-        let curve_lengths = curve_lengths.clone();
         let path_info = PathInfo {
-            closed,
-            constant_speed,
-            curve_lengths: curve_lengths.clone(),
+            closed: *closed,
+            constant_speed: *constant_speed,
+            curve_lengths,
         };
 
         // 链骨必须先 updateByConstraint（TS :707/:791），这里只支持 parent == root 的拓扑。
@@ -195,7 +194,7 @@ impl PathConstraint {
             self.update_path_vertices(
                 slots,
                 slot_pos,
-                &geometry,
+                geometry,
                 path_parent_matrix,
                 root,
                 left,
@@ -208,7 +207,7 @@ impl PathConstraint {
             self.update_path_vertices(
                 slots,
                 slot_pos,
-                &geometry,
+                geometry,
                 path_parent_matrix,
                 root,
                 left,
@@ -263,21 +262,27 @@ impl PathConstraint {
                 if is_chain_scale_mode {
                     self.bone_lengths[i] = len;
                 }
-                self.spaces[i + 1] = (bone_length + self.spacing) * len / bone_length;
+                self.spaces[i + 1] = if bone_length == 0.0 {
+                    0.0
+                } else {
+                    (bone_length + self.spacing) * len / bone_length
+                };
             }
         } else {
             self.spaces.fill(self.spacing);
         }
 
-        self.compute_bezier_curve(
+        if !self.compute_bezier_curve(
             &path_info,
             spaces_count,
             is_tangent_mode,
             self.position_mode == PositionMode::Percent,
             self.spacing_mode == SpacingMode::Percent,
-        );
+        ) {
+            return;
+        }
 
-        let positions = self.positions.clone();
+        let positions = &self.positions;
         let mut rotate_offset = self.rotate_offset;
         let tip = if rotate_offset == 0.0 {
             self.rotate_mode == RotateMode::Chain
@@ -306,7 +311,7 @@ impl PathConstraint {
                 let y = positions[p + 1];
                 let dx = x - bone_x;
                 let dy = y - bone_y;
-                if is_chain_scale_mode {
+                if is_chain_scale_mode && self.bone_lengths[i] > 0.0 {
                     let length = self.bone_lengths[i];
                     let s = ((dx * dx + dy * dy).sqrt() / length - 1.0) * rotate_mix + 1.0;
                     matrix.a *= s;
@@ -408,14 +413,14 @@ impl PathConstraint {
 
         // :292/:314 `weightData !== null` → 权重分支；`null` 时走 :294-312 父骨矩阵。
         if let Some(weight) = geometry.weight.as_deref() {
-            let geometry_bones = slots[slot_pos].geometry_bones.clone(); // :315
+            let geometry_bones = &slots[slot_pos].geometry_bones; // :315
             self.update_weighted_path_vertices(
                 int_array,
                 float_array,
                 vertex_count,
                 scale,
                 weight,
-                &geometry_bones,
+                geometry_bones,
                 root,
                 left,
                 right,
@@ -518,266 +523,172 @@ impl PathConstraint {
         }
     }
 
-    /// 对齐 `PathConstraint._computeVertices`（Constraint.ts:350-357）。
-    ///
-    /// 注意参数语义：`start` 是 `_pathGlobalVertices` 的读起点，`count` 是
-    /// `out` 的写终点，`offset` 是 `out` 的写起点（TS 命名反直觉，照抄）。
-    fn compute_vertices(&self, start: usize, count: usize, offset: usize, out: &mut [f64]) {
-        let mut i = offset;
-        let mut iw = start;
-        while i < count {
-            out[i] = self.path_global_vertices[iw];
-            out[i + 1] = self.path_global_vertices[iw + 1];
-            i += 2;
-            iw += 2;
-        }
-    }
-
-    /// 对齐 `PathConstraint._computeBezierCurve`（Constraint.ts:357-634）。
+    /// Sample the cubic path. A missing length table or a degenerate path
+    /// cannot supply a pose, so leave the chain unchanged in that case.
     fn compute_bezier_curve(
         &mut self,
-        path: &PathInfo,
+        path: &PathInfo<'_>,
         space_count: usize,
         tangents: bool,
         percent_position: bool,
         percent_spacing: bool,
-    ) {
-        let vertex_count = self.path_global_vertices.len() / 2;
-        let is_closed = path.closed;
-        let mut vertices_length = vertex_count * 2;
-        let mut curve_count = vertices_length / 6;
-        let mut pre_curve: isize = -1;
-        let mut position = self.position;
-        self.positions.resize(space_count * 3 + 2, 0.0);
-        let mut curve_vertices = Vec::new();
-
-        if !path.constant_speed {
-            let lengths = &path.curve_lengths;
-            curve_count = curve_count.saturating_sub(if is_closed { 1 } else { 2 });
-            let path_length = lengths.get(curve_count).copied().unwrap_or(0.0);
-            if percent_position {
-                position *= path_length;
-            }
-            if percent_spacing {
-                for i in 0..space_count {
-                    self.spaces[i] *= path_length;
-                }
-            }
-            curve_vertices.resize(8, 0.0);
-            let mut curve = 0usize;
-            for i in 0..space_count {
-                let o = i * 3;
-                position += self.spaces[i];
-                if is_closed {
-                    position %= path_length;
-                    if position < 0.0 {
-                        position += path_length;
-                    }
-                    curve = 0;
-                } else if position < 0.0 || position > path_length {
-                    continue;
-                }
-                let percent = loop {
-                    let len = lengths.get(curve).copied().unwrap_or(0.0);
-                    if position > len {
-                        curve += 1;
-                        continue;
-                    }
-                    break if curve == 0 {
-                        position / len
-                    } else {
-                        let pre_len = lengths.get(curve - 1).copied().unwrap_or(0.0);
-                        (position - pre_len) / (len - pre_len)
-                    };
-                };
-                if curve as isize != pre_curve {
-                    pre_curve = curve as isize;
-                    if is_closed && curve == curve_count {
-                        self.compute_vertices(vertices_length - 4, 4, 0, &mut curve_vertices);
-                        self.compute_vertices(0, 4, 4, &mut curve_vertices);
-                    } else {
-                        self.compute_vertices(curve * 6 + 2, 8, 0, &mut curve_vertices);
-                    }
-                }
-                add_curve_position(
-                    percent,
-                    curve_vertices[0],
-                    curve_vertices[1],
-                    curve_vertices[2],
-                    curve_vertices[3],
-                    curve_vertices[4],
-                    curve_vertices[5],
-                    curve_vertices[6],
-                    curve_vertices[7],
-                    &mut self.positions,
-                    o,
-                    tangents,
-                );
-            }
-            return;
+    ) -> bool {
+        let vertices = &self.path_global_vertices;
+        let count = (vertices.len() / 6).saturating_sub(usize::from(!path.closed));
+        if count == 0 {
+            return false;
         }
 
-        if is_closed {
-            vertices_length += 2;
-            curve_vertices.resize(vertex_count, 0.0);
-            self.compute_vertices(2, vertices_length - 4, 0, &mut curve_vertices);
-            self.compute_vertices(0, 2, vertices_length - 4, &mut curve_vertices);
-            curve_vertices[vertices_length - 2] = curve_vertices[0];
-            curve_vertices[vertices_length - 1] = curve_vertices[1];
+        // Each cubic advances three xy pairs. Only the closing span crosses
+        // the slice boundary: last anchor, outgoing control, incoming control,
+        // first anchor. Both speed modes consume the same four points.
+        let mut closing = [0.0; 8];
+        if path.closed {
+            closing[..4].copy_from_slice(&vertices[vertices.len() - 4..]);
+            closing[4..].copy_from_slice(&vertices[..4]);
+        }
+        let cubic = |index: usize| -> &[f64; 8] {
+            if path.closed && index == count - 1 {
+                &closing
+            } else {
+                vertices[2 + index * 6..]
+                    .first_chunk()
+                    .expect("complete cubic span")
+            }
+        };
+
+        let lengths = if path.constant_speed {
+            self.curve_lengths.resize(count, 0.0);
+            let mut path_length = 0.0;
+            for (index, length) in self.curve_lengths.iter_mut().enumerate() {
+                let &[x1, y1, cx1, cy1, cx2, cy2, x2, y2] = cubic(index);
+                let tmpx = (x1 - cx1 * 2.0 + cx2) * 0.1875;
+                let tmpy = (y1 - cy1 * 2.0 + cy2) * 0.1875;
+                let dddfx = ((cx1 - cx2) * 3.0 - x1 + x2) * 0.09375;
+                let dddfy = ((cy1 - cy2) * 3.0 - y1 + y2) * 0.09375;
+                let mut ddfx = tmpx * 2.0 + dddfx;
+                let mut ddfy = tmpy * 2.0 + dddfy;
+                let mut dfx = (cx1 - x1) * 0.75 + tmpx + dddfx * 0.16666667;
+                let mut dfy = (cy1 - y1) * 0.75 + tmpy + dddfy * 0.16666667;
+                path_length += (dfx * dfx + dfy * dfy).sqrt();
+                dfx += ddfx;
+                dfy += ddfy;
+                ddfx += dddfx;
+                ddfy += dddfy;
+                path_length += (dfx * dfx + dfy * dfy).sqrt();
+                dfx += ddfx;
+                dfy += ddfy;
+                path_length += (dfx * dfx + dfy * dfy).sqrt();
+                dfx += ddfx + dddfx;
+                dfy += ddfy + dddfy;
+                path_length += (dfx * dfx + dfy * dfy).sqrt();
+                *length = path_length;
+            }
+            self.curve_lengths.as_slice()
+        } else if let Some(lengths) = path.curve_lengths.get(..count) {
+            lengths
         } else {
-            curve_count = curve_count.saturating_sub(1);
-            vertices_length -= 4;
-            curve_vertices.resize(vertices_length, 0.0);
-            self.compute_vertices(2, vertices_length, 0, &mut curve_vertices);
+            return false;
+        };
+        let path_length = lengths[count - 1];
+        if !path_length.is_finite() || path_length <= 0.0 {
+            return false;
         }
 
-        let mut curves = vec![0.0; curve_count];
-        let mut path_length = 0.0;
-        let mut x1 = curve_vertices[0];
-        let mut y1 = curve_vertices[1];
-        let mut w = 2;
-        for curve in curves.iter_mut() {
-            let cx1 = curve_vertices[w];
-            let cy1 = curve_vertices[w + 1];
-            let cx2 = curve_vertices[w + 2];
-            let cy2 = curve_vertices[w + 3];
-            let x2 = curve_vertices[w + 4];
-            let y2 = curve_vertices[w + 5];
-            w += 6;
-            let tmpx = (x1 - cx1 * 2.0 + cx2) * 0.1875;
-            let tmpy = (y1 - cy1 * 2.0 + cy2) * 0.1875;
-            let dddfx = ((cx1 - cx2) * 3.0 - x1 + x2) * 0.09375;
-            let dddfy = ((cy1 - cy2) * 3.0 - y1 + y2) * 0.09375;
-            let mut ddfx = tmpx * 2.0 + dddfx;
-            let mut ddfy = tmpy * 2.0 + dddfy;
-            let mut dfx = (cx1 - x1) * 0.75 + tmpx + dddfx * 0.16666667;
-            let mut dfy = (cy1 - y1) * 0.75 + tmpy + dddfy * 0.16666667;
-            path_length += (dfx * dfx + dfy * dfy).sqrt();
-            dfx += ddfx;
-            dfy += ddfy;
-            ddfx += dddfx;
-            ddfy += dddfy;
-            path_length += (dfx * dfx + dfy * dfy).sqrt();
-            dfx += ddfx;
-            dfy += ddfy;
-            path_length += (dfx * dfx + dfy * dfy).sqrt();
-            dfx += ddfx + dddfx;
-            dfy += ddfy + dddfy;
-            path_length += (dfx * dfx + dfy * dfy).sqrt();
-            *curve = path_length;
-            x1 = x2;
-            y1 = y2;
-        }
+        self.positions.resize(space_count * 3 + 2, 0.0);
+        let mut position = self.position;
         if percent_position {
             position *= path_length;
         }
-        if percent_spacing {
-            for i in 0..space_count {
-                self.spaces[i] *= path_length;
-            }
-        }
-
-        let mut curve_length = 0.0;
-        let mut curve = 0usize;
-        let mut segment = 0usize;
-        for i in 0..space_count {
-            let o = i * 3;
-            position += self.spaces[i];
-            let mut p = position;
-            if is_closed {
-                p %= path_length;
-                if p < 0.0 {
-                    p += path_length;
+        let mut curve = 0;
+        let mut segment = 0;
+        let mut previous = None;
+        for (i, &space) in self.spaces[..space_count].iter().enumerate() {
+            position += if percent_spacing {
+                space * path_length
+            } else {
+                space
+            };
+            let mut distance = position;
+            if path.closed {
+                distance = distance.rem_euclid(path_length);
+                if !path.constant_speed {
+                    // The authored-length branch wraps the running position.
+                    position = distance;
                 }
-                curve = 0;
-            } else if p < 0.0 || p > path_length {
+            } else if distance < 0.0 || distance > path_length {
                 continue;
             }
-            loop {
-                let length = curves.get(curve).copied().unwrap_or(0.0);
-                if p > length {
-                    curve += 1;
-                    continue;
+
+            let mut t = interval_fraction(lengths, distance, &mut curve);
+            let points = cubic(curve);
+            if path.constant_speed {
+                if previous != Some(curve) {
+                    measure_segments(points, &mut self.segments);
+                    previous = Some(curve);
+                    segment = 0;
                 }
-                if curve == 0 {
-                    p /= length;
-                } else {
-                    let prev = curves[curve - 1];
-                    p = (p - prev) / (length - prev);
-                }
-                break;
+                let local_distance = t * self.segments[9];
+                let offset = interval_fraction(&self.segments, local_distance, &mut segment);
+                t = (segment as f64 + offset) * 0.1;
             }
-            if curve as isize != pre_curve {
-                pre_curve = curve as isize;
-                let ii = curve * 6;
-                let (cx1, cy1, cx2, cy2, x2, y2) = (
-                    curve_vertices[ii + 2],
-                    curve_vertices[ii + 3],
-                    curve_vertices[ii + 4],
-                    curve_vertices[ii + 5],
-                    curve_vertices[ii + 6],
-                    curve_vertices[ii + 7],
-                );
-                let (ax1, ay1) = (curve_vertices[ii], curve_vertices[ii + 1]);
-                let tmpx = (ax1 - cx1 * 2.0 + cx2) * 0.03;
-                let tmpy = (ay1 - cy1 * 2.0 + cy2) * 0.03;
-                let dddfx = ((cx1 - cx2) * 3.0 - ax1 + x2) * 0.006;
-                let dddfy = ((cy1 - cy2) * 3.0 - ay1 + y2) * 0.006;
-                let mut ddfx = tmpx * 2.0 + dddfx;
-                let mut ddfy = tmpy * 2.0 + dddfy;
-                let mut dfx = (cx1 - ax1) * 0.3 + tmpx + dddfx * 0.16666667;
-                let mut dfy = (cy1 - ay1) * 0.3 + tmpy + dddfy * 0.16666667;
-                curve_length = (dfx * dfx + dfy * dfy).sqrt();
-                self.segments[0] = curve_length;
-                for index in 1..8 {
-                    dfx += ddfx;
-                    dfy += ddfy;
-                    ddfx += dddfx;
-                    ddfy += dddfy;
-                    curve_length += (dfx * dfx + dfy * dfy).sqrt();
-                    self.segments[index] = curve_length;
-                }
-                dfx += ddfx;
-                dfy += ddfy;
-                curve_length += (dfx * dfx + dfy * dfy).sqrt();
-                self.segments[8] = curve_length;
-                dfx += ddfx + dddfx;
-                dfy += ddfy + dddfy;
-                curve_length += (dfx * dfx + dfy * dfy).sqrt();
-                self.segments[9] = curve_length;
-                segment = 0;
-            }
-            p *= curve_length;
-            loop {
-                let length = self.segments.get(segment).copied().unwrap_or(0.0);
-                if p > length {
-                    segment += 1;
-                    continue;
-                }
-                if segment == 0 {
-                    p /= length;
-                } else {
-                    let prev = self.segments[segment - 1];
-                    p = segment as f64 + (p - prev) / (length - prev);
-                }
-                break;
-            }
-            add_curve_position(
-                p * 0.1,
-                curve_vertices[curve * 6],
-                curve_vertices[curve * 6 + 1],
-                curve_vertices[curve * 6 + 2],
-                curve_vertices[curve * 6 + 3],
-                curve_vertices[curve * 6 + 4],
-                curve_vertices[curve * 6 + 5],
-                curve_vertices[curve * 6 + 6],
-                curve_vertices[curve * 6 + 7],
-                &mut self.positions,
-                o,
-                tangents,
-            );
+            add_curve_position(t, points, &mut self.positions, i * 3, tangents);
         }
+        true
     }
+}
+
+/// Cursor into cumulative distances. Samples can move backwards when the
+/// path wraps or spacing is negative, including within the same cubic.
+fn interval_fraction(lengths: &[f64], distance: f64, index: &mut usize) -> f64 {
+    if *index > 0 && distance <= lengths[*index - 1] {
+        *index = 0;
+    }
+    while *index + 1 < lengths.len() && distance > lengths[*index] {
+        *index += 1;
+    }
+    let start = if *index == 0 {
+        0.0
+    } else {
+        lengths[*index - 1]
+    };
+    let width = lengths[*index] - start;
+    if width > 0.0 {
+        (distance - start) / width
+    } else {
+        0.0
+    }
+}
+
+/// Ten forward differences for constant-speed interpolation (Constraint.ts).
+fn measure_segments(points: &[f64; 8], segments: &mut [f64; 10]) {
+    let &[ax1, ay1, cx1, cy1, cx2, cy2, x2, y2] = points;
+    let tmpx = (ax1 - cx1 * 2.0 + cx2) * 0.03;
+    let tmpy = (ay1 - cy1 * 2.0 + cy2) * 0.03;
+    let dddfx = ((cx1 - cx2) * 3.0 - ax1 + x2) * 0.006;
+    let dddfy = ((cy1 - cy2) * 3.0 - ay1 + y2) * 0.006;
+    let mut ddfx = tmpx * 2.0 + dddfx;
+    let mut ddfy = tmpy * 2.0 + dddfy;
+    let mut dfx = (cx1 - ax1) * 0.3 + tmpx + dddfx * 0.16666667;
+    let mut dfy = (cy1 - ay1) * 0.3 + tmpy + dddfy * 0.16666667;
+    let mut curve_length = (dfx * dfx + dfy * dfy).sqrt();
+    segments[0] = curve_length;
+    for length in &mut segments[1..8] {
+        dfx += ddfx;
+        dfy += ddfy;
+        ddfx += dddfx;
+        ddfy += dddfy;
+        curve_length += (dfx * dfx + dfy * dfy).sqrt();
+        *length = curve_length;
+    }
+    dfx += ddfx;
+    dfy += ddfy;
+    curve_length += (dfx * dfx + dfy * dfy).sqrt();
+    segments[8] = curve_length;
+    dfx += ddfx + dddfx;
+    dfy += ddfy + dddfy;
+    curve_length += (dfx * dfx + dfy * dfy).sqrt();
+    segments[9] = curve_length;
 }
 
 fn update_chain_bone(right: &mut [Bone], root: &mut Bone, pos: usize, flip_x: bool, flip_y: bool) {
@@ -884,10 +795,10 @@ fn geometry_bone_matrix(
         .map_or_else(Default::default, |bone| bone.global_transform_matrix)
 }
 
-struct PathInfo {
+struct PathInfo<'a> {
     closed: bool,
     constant_speed: bool,
-    curve_lengths: Vec<f64>,
+    curve_lengths: &'a [f64],
 }
 
 fn slot_raw_display(slot: &Slot) -> Option<std::sync::Arc<crate::model::DisplayData>> {
@@ -897,21 +808,8 @@ fn slot_raw_display(slot: &Slot) -> Option<std::sync::Arc<crate::model::DisplayD
     slot.display_frames.get(index)?.raw_display_data.clone()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn add_curve_position(
-    t: f64,
-    x1: f64,
-    y1: f64,
-    cx1: f64,
-    cy1: f64,
-    cx2: f64,
-    cy2: f64,
-    x2: f64,
-    y2: f64,
-    out: &mut [f64],
-    offset: usize,
-    tangents: bool,
-) {
+fn add_curve_position(t: f64, points: &[f64; 8], out: &mut [f64], offset: usize, tangents: bool) {
+    let &[x1, y1, cx1, cy1, cx2, cy2, x2, y2] = points;
     if t == 0.0 {
         out[offset] = x1;
         out[offset + 1] = y1;
@@ -1007,6 +905,7 @@ mod tests {
             positions: Vec::new(),
             bone_lengths: Vec::new(),
             path_global_vertices: Vec::new(),
+            curve_lengths: Vec::new(),
             segments: [0.0; 10],
         };
         (path, slot, geometry)
@@ -1163,9 +1062,8 @@ mod tests {
         assert_eq!(path.path_global_vertices, vec![2.0, 0.0]);
     }
 
-    #[test]
-    fn percent_position_spacing_and_tangents_match_js() {
-        let mut path = PathConstraint {
+    fn sampling_path() -> PathConstraint {
+        PathConstraint {
             path_slot: SlotIdx(0),
             bones: Vec::new(),
             root: BoneIdx(0),
@@ -1184,8 +1082,14 @@ mod tests {
             positions: Vec::new(),
             bone_lengths: Vec::new(),
             path_global_vertices: Vec::new(),
+            curve_lengths: Vec::new(),
             segments: [0.0; 10],
-        };
+        }
+    }
+
+    #[test]
+    fn percent_position_spacing_and_tangents_match_js() {
+        let mut path = sampling_path();
         // 15 个点（30 个 float），与 `_computeBezierCurve` 的顶点布局一致。
         for index in 0..15 {
             path.path_global_vertices.push(index as f64 * 10.0);
@@ -1195,7 +1099,7 @@ mod tests {
         let info = PathInfo {
             closed: false,
             constant_speed: true,
-            curve_lengths: Vec::new(),
+            curve_lengths: &[],
         };
         let samples: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../testdata/golden_path/percent_samples.json"
@@ -1204,7 +1108,7 @@ mod tests {
         for sample in samples.as_array().unwrap() {
             path.position = sample["position"].as_f64().unwrap();
             path.spaces = vec![0.0, 0.25, 0.25];
-            path.compute_bezier_curve(&info, 3, true, true, true);
+            assert!(path.compute_bezier_curve(&info, 3, true, true, true));
             for (actual, expected) in path
                 .positions
                 .iter()
@@ -1218,5 +1122,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn closed_square_samples_all_four_sides_and_wraps_in_both_directions() {
+        let mut path = sampling_path();
+        // A square with straight cubic sides of length 30. The incoming
+        // control point for the closing side precedes the first anchor.
+        path.path_global_vertices = vec![
+            0.0, 10.0, 0.0, 0.0, 10.0, 0.0, 20.0, 0.0, 30.0, 0.0, 30.0, 10.0, 30.0, 20.0, 30.0,
+            30.0, 20.0, 30.0, 10.0, 30.0, 0.0, 30.0, 0.0, 20.0,
+        ];
+        for constant_speed in [false, true] {
+            let info = PathInfo {
+                closed: true,
+                constant_speed,
+                curve_lengths: &[30.0, 60.0, 90.0, 120.0],
+            };
+            // Last two samples move backwards within the same cubic, once
+            // by wrapping and once via negative spacing.
+            path.position = -15.0;
+            path.spaces = vec![0.0, 30.0, 30.0, 30.0, 30.0, 40.0, 102.0, -2.0];
+            let expected = [
+                (0.0, 15.0),
+                (15.0, 0.0),
+                (30.0, 15.0),
+                (15.0, 30.0),
+                (0.0, 15.0),
+                (25.0, 0.0),
+                (7.0, 0.0),
+                (5.0, 0.0),
+            ];
+            assert!(path.compute_bezier_curve(&info, expected.len(), true, false, false));
+            let samples = path.positions.as_chunks::<3>().0;
+            assert_eq!(samples.len(), expected.len());
+            for (sample, (x, y)) in samples.iter().zip(expected) {
+                assert!(
+                    (sample[0] - x).abs() < 1e-8 && (sample[1] - y).abs() < 1e-8,
+                    "constant_speed={constant_speed}: expected ({x}, {y}), got {sample:?}"
+                );
+                assert!(sample[2].is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn degenerate_paths_do_not_apply_invalid_samples() {
+        let mut path = sampling_path();
+        let info = PathInfo {
+            closed: true,
+            constant_speed: true,
+            curve_lengths: &[],
+        };
+        assert!(!path.compute_bezier_curve(&info, 1, true, false, false));
+        path.path_global_vertices.resize(24, 0.0);
+        assert!(!path.compute_bezier_curve(&info, 1, true, false, false));
+        let missing_lengths = PathInfo {
+            constant_speed: false,
+            ..info
+        };
+        assert!(!path.compute_bezier_curve(&missing_lengths, 1, true, false, false));
     }
 }

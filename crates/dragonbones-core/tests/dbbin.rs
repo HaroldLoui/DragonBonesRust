@@ -217,3 +217,33 @@ fn dbbin_header_rejects_invalid_input() {
             .is_none()
     );
 }
+
+#[test]
+fn one_parser_can_alternate_binary_and_json_without_sharing_scratch_arrays() {
+    use dragonbones_core::parser::ObjectDataParser;
+
+    let mut parser = ObjectDataParser::new();
+    let (dir, stem) = ASSETS[0];
+    let path = dbbin_root().join(dir).join(format!("{stem}.dbbin"));
+    let bytes = std::fs::read(path).unwrap();
+    let first = parser.parse_binary_dragon_bones_data(&bytes, 1.0).unwrap();
+    assert_eq!(first.binary.as_deref(), Some(bytes.as_slice()));
+
+    let (dir, stem) = ASSETS[1];
+    let json = read_json(&dbbin_root().join(dir).join(format!("{stem}.json")));
+    let middle = parser.parse_dragon_bones_data(&json, 1.0).unwrap();
+    let fresh = ObjectDataParser::new()
+        .parse_dragon_bones_data(&json, 1.0)
+        .unwrap();
+    assert_eq!(
+        middle.root.as_ref().unwrap().ir,
+        fresh.root.as_ref().unwrap().ir
+    );
+
+    let last = parser.parse_binary_dragon_bones_data(&bytes, 1.0).unwrap();
+    assert_eq!(
+        first.root.as_ref().unwrap().ir,
+        last.root.as_ref().unwrap().ir
+    );
+    assert_eq!(last.binary, first.binary);
+}

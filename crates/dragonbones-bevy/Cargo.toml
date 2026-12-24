@@ -22,3 +22,7 @@ bench = false
 [[bench]]
 name = "sync"
 harness = false
+
+[[bench]]
+name = "lifecycle"
+harness = false

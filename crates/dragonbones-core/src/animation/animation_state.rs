@@ -2,10 +2,10 @@
 
 use crate::core::enums::AnimationBlendType;
 use crate::model::{AnimationConfig, AnimationData};
-use std::collections::HashSet;
 
 use super::AnimationUpdateCtx;
-use super::blend_state::BlendStates;
+use super::blend_state::BlendTable;
+use super::bone_mask::BoneMask;
 use super::state_id::StateId;
 use super::timeline_state::{ActionTimelineTime, TimelinePlayState};
 use super::timeline_states::TimelineInstance;
@@ -153,7 +153,7 @@ pub struct AnimationState {
     pub weight_result: f64,
     pub action_play_state: TimelinePlayState,
     pub(crate) timeline_dirty: TimelineDirty,
-    pub(crate) bone_mask: Vec<String>,
+    pub(super) bone_mask: BoneMask,
     pub(crate) action_timeline: Option<TimelineInstance>,
     pub(crate) z_order_timeline: Option<TimelineInstance>,
     pub(crate) bone_timelines: Vec<TimelineInstance>,
@@ -162,10 +162,9 @@ pub struct AnimationState {
     pub(crate) slot_blend_timelines: Vec<TimelineInstance>,
     pub(crate) constraint_timelines: Vec<TimelineInstance>,
     pub(crate) animation_timelines: Vec<TimelineInstance>,
-    pub(crate) pose_timeline_ids: Vec<u32>,
-    pub(crate) next_timeline_id: u32,
     pub(crate) parent: Option<StateId>,
     pub(crate) id: Option<StateId>,
+    pub(crate) started: u64,
     pub(crate) armature: Option<ArmatureIdx>,
 }
 
@@ -202,7 +201,7 @@ impl Default for AnimationState {
             weight_result: 0.0,
             action_play_state: TimelinePlayState::Start,
             timeline_dirty: TimelineDirty::RebuildAll,
-            bone_mask: Vec::new(),
+            bone_mask: BoneMask::default(),
             action_timeline: None,
             z_order_timeline: None,
             bone_timelines: Vec::new(),
@@ -211,10 +210,9 @@ impl Default for AnimationState {
             slot_blend_timelines: Vec::new(),
             constraint_timelines: Vec::new(),
             animation_timelines: Vec::new(),
-            pose_timeline_ids: Vec::new(),
-            next_timeline_id: 0,
             parent: None,
             id: None,
+            started: 0,
             armature: None,
         }
     }
@@ -284,7 +282,7 @@ impl AnimationState {
             self.fade_progress = 0.999999;
         }
         if !config.bone_mask.is_empty() {
-            self.bone_mask.clone_from(&config.bone_mask);
+            self.bone_mask = BoneMask::from_names(&config.bone_mask);
         }
         self.timeline_dirty = TimelineDirty::RebuildAll;
     }
@@ -485,15 +483,15 @@ impl AnimationState {
         context: &mut AnimationUpdateCtx<'_>,
         runtime: &mut RuntimeCtx<'_>,
         cache_frame_rate: f64,
-        blend_states: &mut BlendStates,
-    ) -> Vec<FadeEvent> {
+        blend_states: &mut BlendTable,
+    ) {
         let fade_events = self.advance_time(passed_time, parent_weight_result);
         let event_active = self.parent.is_none() && self.action_enabled;
         if event_active {
             for event in &fade_events {
                 let event_type = event.event_type();
                 if context.proxy.has_db_event_listener(event_type) {
-                    context.buffer_lifecycle_event(runtime, event_type);
+                    context.buffer_lifecycle_event(runtime, self, event_type);
                 }
             }
         }
@@ -518,7 +516,7 @@ impl AnimationState {
 
         // Official ActionTimelineState runs before the zero-weight early return.
         if self.weight == 0.0 {
-            return Vec::new();
+            return;
         }
 
         let is_cache_enabled = self.fade_state == FadeState::Complete && cache_frame_rate > 0.0;
@@ -548,31 +546,34 @@ impl AnimationState {
         let mut update_timelines = true;
         let mut update_bone_timeline = true;
         if is_cache_enabled && let Some(action_timeline) = self.action_timeline.as_ref() {
+            if let Some(cache) = &mut context.frame_cache {
+                let terminal =
+                    self.play_times > 0 && self.current_play_times >= self.play_times - 1;
+                cache.select_pass(&self.animation_name, terminal);
+                if cache.switched {
+                    *context.cache_frame_index = -1;
+                    cache
+                        .rows
+                        .bind(context.armature_data, context.bones, context.slots);
+                }
+            }
             let cache_frame_index =
                 (action_timeline.base.current_time * cache_frame_rate).floor() as i32;
             if *context.cache_frame_index == cache_frame_index {
                 update_timelines = false;
                 update_bone_timeline = false;
             } else {
-                *context.cache_frame_index = cache_frame_index;
-                let animation_name = self.animation_name.clone();
-                if let Some(cache) = context
+                // Armature publishes the cached bit after bones and slots have
+                // written their offsets. An out-of-range sample stays uncached.
+                if let Some(&hit) = context
                     .frame_cache
-                    .as_mut()
-                    .and_then(|cache| cache.animation_mut(&animation_name))
+                    .as_ref()
+                    .and_then(|cache| cache.rows.cached_frames.get(cache_frame_index as usize))
                 {
-                    if cache
-                        .cached_frames
-                        .get(cache_frame_index as usize)
-                        .copied()
-                        .unwrap_or(false)
-                    {
-                        update_bone_timeline = false;
-                    } else if let Some(entry) =
-                        cache.cached_frames.get_mut(cache_frame_index as usize)
-                    {
-                        *entry = true;
-                    }
+                    *context.cache_frame_index = cache_frame_index;
+                    update_bone_timeline = !hit;
+                } else {
+                    *context.cache_frame_index = -1;
                 }
             }
         }
@@ -596,7 +597,6 @@ impl AnimationState {
         }
 
         self.finish_advance();
-        Vec::new()
     }
 
     /// Performs the fade-complete cleanup at the tail of the state update,
@@ -619,19 +619,9 @@ impl AnimationState {
         group: TimelineGroup,
         mut timeline: TimelineInstance,
         is_pose: bool,
-    ) -> u32 {
-        let id = self.next_timeline_id;
-        self.next_timeline_id = self
-            .next_timeline_id
-            .checked_add(1)
-            .expect("AnimationState exhausted timeline IDs");
-        timeline.id = id;
+    ) {
         timeline.is_pose = is_pose;
-        if is_pose {
-            self.pose_timeline_ids.push(id);
-        }
         self.timeline_group_mut(group).push(timeline);
-        id
     }
 
     pub(crate) fn timeline_group_mut(
@@ -655,15 +645,15 @@ impl AnimationState {
     }
 
     fn remove_pose_timelines(&mut self) {
-        if self.pose_timeline_ids.is_empty() {
-            return;
-        }
-        let pose_ids: HashSet<_> = self.pose_timeline_ids.iter().copied().collect();
         for group in TIMELINE_GROUP_UPDATE_ORDER {
-            self.timeline_group_mut(group)
-                .retain(|timeline| !pose_ids.contains(&timeline.id));
+            let timelines = self.timeline_group_mut(group);
+            timelines.retain(|timeline| !timeline.is_pose);
+            // Groups made entirely of fallback poses can otherwise retain
+            // dozens of empty timeline slots for the rest of the animation.
+            if timelines.is_empty() {
+                *timelines = Vec::new();
+            }
         }
-        self.pose_timeline_ids.clear();
     }
 
     #[must_use]
@@ -719,6 +709,36 @@ impl AnimationState {
             })
     }
 
+    /// Changes the current clip's loop policy without restarting its playhead.
+    /// Use the source retained by the state even if the player has since
+    /// replaced the definition with another clip of the same name.
+    pub(crate) fn set_play_times(&mut self, requested: i32) -> bool {
+        let Some(clip) = self
+            .action_timeline
+            .as_ref()
+            .and_then(|t| t.source.animation_data())
+        else {
+            return false;
+        };
+        let count = clip.resolved_play_times(requested);
+        if self.play_times == count {
+            return false;
+        }
+        self.play_times = count;
+        // The last key may now tween to the first key, or vice versa.
+        // Re-evaluate value axes, leaving the action cursor intact so frame
+        // events aren't replayed on a zero-time update.
+        for group in TIMELINE_GROUP_UPDATE_ORDER {
+            for axis in self.timeline_group_mut(group) {
+                if axis.base.frame_count > 1 {
+                    axis.base.frame_index = -1;
+                    axis.base.current_time = -1.0;
+                }
+            }
+        }
+        true
+    }
+
     pub fn set_weight(&mut self, weight: f64) {
         if self.weight == weight {
             return;
@@ -738,64 +758,32 @@ impl AnimationState {
     }
 
     #[must_use]
+    pub(crate) fn has_bone_mask(&self) -> bool {
+        !self.bone_mask.is_empty()
+    }
+
+    /// An empty mask allows every bone, including unrecognized names.
+    #[must_use]
     pub fn contains_bone_mask(&self, bone_name: &str) -> bool {
-        self.bone_mask.is_empty() || self.bone_mask.iter().any(|name| name == bone_name)
+        self.bone_mask.contains(bone_name)
     }
 
     pub fn add_bone_mask(&mut self, bone_name: &str, recursive: bool, bones: &[Bone]) {
-        let Some(bone) = bones.iter().find(|bone| bone.bone_name == bone_name) else {
-            return;
-        };
-        if !self.bone_mask.iter().any(|name| name == bone_name) {
-            self.bone_mask.push(bone_name.to_owned());
+        if self.bone_mask.add(bone_name, recursive, bones) {
+            self.mark_timelines_for_refresh();
         }
-
-        if recursive {
-            for child in bones {
-                if !self.bone_mask.iter().any(|name| name == &child.bone_name)
-                    && bone.contains(bones, child.idx)
-                {
-                    self.bone_mask.push(child.bone_name.clone());
-                }
-            }
-        }
-        self.mark_timelines_for_refresh();
     }
 
     pub fn remove_bone_mask(&mut self, bone_name: &str, recursive: bool, bones: &[Bone]) {
-        if let Some(index) = self.bone_mask.iter().position(|name| name == bone_name) {
-            self.bone_mask.remove(index);
+        if self.bone_mask.remove(bone_name, recursive, bones) {
+            self.mark_timelines_for_refresh();
         }
-
-        if recursive && let Some(bone) = bones.iter().find(|bone| bone.bone_name == bone_name) {
-            if !self.bone_mask.is_empty() {
-                let mut index = 0;
-                while index < self.bone_mask.len() {
-                    let remove = bones
-                        .iter()
-                        .find(|candidate| candidate.bone_name == self.bone_mask[index])
-                        .is_some_and(|candidate| bone.contains(bones, candidate.idx));
-                    if remove {
-                        self.bone_mask.remove(index);
-                    } else {
-                        index += 1;
-                    }
-                }
-            } else {
-                for candidate in bones {
-                    if candidate.idx != bone.idx && !bone.contains(bones, candidate.idx) {
-                        self.bone_mask.push(candidate.bone_name.clone());
-                    }
-                }
-            }
-        }
-
-        self.mark_timelines_for_refresh();
     }
 
     pub fn remove_all_bone_mask(&mut self) {
-        self.bone_mask.clear();
-        self.mark_timelines_for_refresh();
+        if self.bone_mask.clear() {
+            self.mark_timelines_for_refresh();
+        }
     }
 }
 
@@ -844,6 +832,7 @@ mod tests {
             data: Arc::clone(&data),
             owner_armature: "test".to_owned(),
             animation_name: "walk".to_owned(),
+            definition: None,
         };
         let timeline = TimelineInstance::new(
             TimelineType::BoneTranslate,
@@ -970,6 +959,7 @@ mod tests {
     fn fade_completion_removes_pose_timelines_but_keeps_animation_timelines() {
         let (mut state, pose_timeline) = pose_timeline_state();
         state.push_timeline(TimelineGroup::Bone, pose_timeline.clone(), true);
+        state.push_timeline(TimelineGroup::Slot, pose_timeline.clone(), true);
         state.push_timeline(TimelineGroup::Bone, pose_timeline, false);
         state.fade_state = FadeState::Complete;
         state.sub_fade_state = SubFadeState::Complete;
@@ -978,7 +968,8 @@ mod tests {
 
         assert_eq!(state.bone_timelines.len(), 1);
         assert!(!state.bone_timelines[0].is_pose);
-        assert!(state.pose_timeline_ids.is_empty());
+        assert!(state.slot_timelines.is_empty());
+        assert_eq!(state.slot_timelines.capacity(), 0);
         assert_eq!(state.sub_fade_state, SubFadeState::Fading);
     }
 
@@ -1129,7 +1120,7 @@ mod tests {
     /// 全部移除，普通动画 timeline 保留。
     #[test]
     fn reset_to_pose_resets_uncovered_bone_and_slot_then_removes_pose_axes() {
-        use crate::animation::blend_state::BlendStates;
+        use crate::animation::blend_state::BlendTable;
         use crate::animation::timeline_states::rebuild::rebuild;
         use crate::animation::timeline_states::test_support::{
             ARMATURE, CtxFixture, build_data, make_state, make_timeline, timeline_data, timeline_ir,
@@ -1198,7 +1189,7 @@ mod tests {
         fixture.bones[0].animation_pose.x = 5.0;
         fixture.bones[1].animation_pose.x = 7.0;
 
-        let mut blend_states = BlendStates::default();
+        let mut blend_states = BlendTable::default();
         fixture.with_context(|context| rebuild(&mut state, context, &mut blend_states));
 
         let uncovered_pose = state
@@ -1220,10 +1211,6 @@ mod tests {
             }),
             "resetToPose=true 时未覆盖槽 `slot` 应获得 pose Slot 轴（至少 SlotDisplay）"
         );
-        assert!(
-            !state.pose_timeline_ids.is_empty(),
-            "rebuild 后 pose_timeline_ids 应记录 fallback 轴"
-        );
 
         state.weight_result = 1.0;
         state.fade_state = FadeState::Complete;
@@ -1241,10 +1228,6 @@ mod tests {
         state.fade_state = FadeState::Complete;
         state.sub_fade_state = SubFadeState::Complete;
         state.finish_advance();
-        assert!(
-            state.pose_timeline_ids.is_empty(),
-            "fade 完成后 pose_timeline_ids 应清空"
-        );
         assert!(
             state
                 .bone_timelines

@@ -70,6 +70,7 @@ impl Default for BaseTimelineState {
 
 impl BaseTimelineState {
     /// Updates this timeline's local time, matching `_setCurrentTime` branch order.
+    #[inline(always)]
     pub fn set_current_time(&mut self, input: TimelineTimeInput) -> bool {
         let previous_state = self.play_state;
         let previous_play_times = self.current_play_times;
@@ -157,11 +158,13 @@ impl BaseTimelineState {
         frame_indices_offset: usize,
         frame_indices: &[i32],
     ) -> Option<i32> {
-        let frame_position = (current_time * frame_rate).floor();
+        let frame_position = current_time * frame_rate;
         if !frame_position.is_finite() || frame_position < 0.0 {
             return None;
         }
-        let frame_position = usize::try_from(frame_position as u64).ok()?;
+        // A nonnegative finite coordinate truncates to its floor. An overflow
+        // saturates to usize::MAX and cannot index a slice.
+        let frame_position = frame_position as usize;
         frame_indices
             .get(frame_indices_offset.checked_add(frame_position)?)
             .copied()
@@ -475,6 +478,22 @@ mod tests {
         assert!(paused.set_current_time(frame));
         assert_eq!(paused.play_state, TimelinePlayState::Start);
         assert_eq!(paused.current_time, 1.0);
+    }
+
+    #[test]
+    fn fractional_and_non_finite_indices_preserve_checked_lookup() {
+        let at = |x| BaseTimelineState::lookup_frame_index(x, 1.0, 1, &[5, 6, 7]);
+        assert_eq!(at(0.999), Some(6));
+        assert_eq!(at(1.999), Some(7));
+        assert_eq!(at(2.0), None);
+        assert_eq!(at(-0.0), Some(6));
+        for value in [-0.01, f64::NEG_INFINITY, f64::INFINITY, f64::NAN, f64::MAX] {
+            assert_eq!(at(value), None);
+        }
+        assert_eq!(
+            BaseTimelineState::lookup_frame_index(1.0, 1.0, usize::MAX, &[0]),
+            None
+        );
     }
 
     #[test]

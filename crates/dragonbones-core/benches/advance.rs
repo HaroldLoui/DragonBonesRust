@@ -37,5 +37,16 @@ fn advance_rigs(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, advance_rigs);
+fn masks(c: &mut Criterion) {
+    for spec in common::RIGS {
+        let mut playback = common::MaskPlayback::new(&common::load_rig(spec));
+        let mut group = c.benchmark_group(format!("mask/{}", spec.name));
+        group.bench_function("repeat_add", |b| b.iter(|| playback.readd()));
+        group.bench_function("toggle_two_ticks", |b| b.iter(|| playback.toggle()));
+        group.bench_function("rebuild_subtree", |b| b.iter(|| playback.rebuild()));
+        group.finish();
+    }
+}
+
+criterion_group!(benches, advance_rigs, masks);
 criterion_main!(benches);

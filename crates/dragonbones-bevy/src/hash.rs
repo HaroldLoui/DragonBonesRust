@@ -12,6 +12,7 @@
 //! - [`slot_visual_hash`] decides whether one slot's mesh has to be rebuilt
 //!   (display/texture/geometry content changed without a display-frame change).
 
+use dragonbones_core::armature::bone::BoneRuntime;
 use dragonbones_core::armature::{Armature, Slot};
 use dragonbones_core::geom::{ColorTransform, Matrix};
 
@@ -20,7 +21,8 @@ const POSE_HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 /// FNV-1a 64-bit prime.
 const POSE_HASH_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-/// Small deterministic FNV-1a hasher.
+/// Word-wise pose fingerprint using the FNV constants. Rotate between words
+/// so changes in the sign bits of two floats cannot simply cancel out.
 pub(crate) struct PoseHasher(u64);
 
 impl PoseHasher {
@@ -29,7 +31,7 @@ impl PoseHasher {
     }
 
     pub(crate) fn mix(&mut self, value: u64) {
-        self.0 = (self.0 ^ value).wrapping_mul(POSE_HASH_PRIME);
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(POSE_HASH_PRIME);
     }
 
     pub(crate) fn mix_f64(&mut self, value: f64) {
@@ -107,9 +109,14 @@ pub(crate) fn slot_visual_hash(slot: &Slot) -> u64 {
 /// Slot iteration order is part of the hash (the draw order feeds the z write),
 /// so changing slot draw order marks the armature dirty as well.
 pub(crate) fn armature_pose_hash(armature: &Armature) -> u64 {
-    let mut hasher = PoseHasher::new();
+    // The per-item computations are independent. Only their final values
+    // need to participate in the order-dependent accumulation.
+    let mut pose = PoseHasher::new();
     for slot in armature.get_slots() {
+        let mut hasher = PoseHasher::new();
         hasher.mix(u64::from(slot.idx.0));
+        hasher.mix_usize(slot.draw_rank);
+        hasher.mix_usize(slot.parent.index());
         hash_matrix(&mut hasher, &slot.base.global_transform_matrix);
         hasher.mix_bool(slot.visible);
         hasher.mix_bool(slot.display.is_some());
@@ -130,12 +137,22 @@ pub(crate) fn armature_pose_hash(armature: &Armature) -> u64 {
                 hasher.mix_f64(*value);
             }
         }
+        pose.mix(hasher.finish());
     }
     // Skinned meshes are rebuilt from bone matrices, and slot visibility depends
     // on the parent bone, so bone state is part of the pose too.
     for bone in &armature.bones {
+        let mut hasher = PoseHasher::new();
         hash_matrix(&mut hasher, &bone.base.global_transform_matrix);
         hasher.mix_bool(bone.visible);
+        // A surface's global matrix is fitted to its four corners. Interior
+        // points can still move vertices of a mesh attached to the surface.
+        if let BoneRuntime::Surface(surface) = &bone.runtime {
+            for &value in &surface.vertices {
+                hasher.mix_f64(value);
+            }
+        }
+        pose.mix(hasher.finish());
     }
-    hasher.finish()
+    pose.finish()
 }

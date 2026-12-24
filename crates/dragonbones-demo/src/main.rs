@@ -12,21 +12,22 @@ use bevy::ui::{
 };
 use bevy::ui_widgets::{Activate, Button};
 use bevy::window::WindowResolution;
-use dragonbones_bevy::DragonBonesRuntime;
 use dragonbones_bevy::prelude::*;
 
-/// Usage:
-///   cargo run -p dragonbones-demo                 # show the first rig in load order
-///   cargo run -p dragonbones-demo -- <rig>        # show <rig> first
-///   cargo run -p dragonbones-demo -- --list       # list the rigs found under assets/
+/// Preview DragonBones assets in Bevy.
 ///
-/// Every rig under `assets/<rig>/<rig>_ske.json` is loaded; the right-hand panel
-/// switches between them (click a name, or press Up/Down). The left-hand panel
-/// lists the current rig's animations and plays whichever one you click; below
-/// it are preview controls with a clickable seek bar. Space pauses, 1-9 and
-/// Left/Right cycle animations, `[`/`]` change speed, F1 toggles the bone
-/// gizmos, F2 cycles the first multi-frame slot's display, F3 toggles a white
-/// color-offset flash, and M adds eight extra instances of the current rig.
+/// ```text
+/// cargo run -p dragonbones-demo
+/// cargo run -p dragonbones-demo -- Dragon
+/// cargo run -p dragonbones-demo -- --list
+/// ```
+///
+/// The catalog scans `assets/<rig>/<rig>_ske.json` and loads the selected rig.
+/// Click a name on the right or press Up/Down to switch rigs. The left panel
+/// lists animations with preview controls and a seek bar. Space pauses, 1-9
+/// and Left/Right cycle animations, and `[`/`]` change speed. F1 toggles the
+/// debug overlay, F2 cycles the first multi-frame slot's display, F3 toggles
+/// a white color-offset flash, and M adds eight extra instances.
 fn main() {
     let rigs = match parse_cli() {
         Cli::Help => {
@@ -56,11 +57,6 @@ fn main() {
         usage_error("no rigs found under assets/");
     }
     let initial = &rigs[index];
-    let current = initial
-        .animations
-        .iter()
-        .position(|animation| *animation == initial.default_animation)
-        .unwrap_or(0);
     let title = format!("DragonBonesRust - {}", initial.display);
     println!(
         "discovered {} rigs, showing `{}` ({}/{})",
@@ -70,24 +66,38 @@ fn main() {
         rigs.len()
     );
 
-    App::new()
-        .add_plugins(
-            DefaultPlugins
-                .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        title,
-                        resolution: WindowResolution::new(1280, 720)
-                            .with_scale_factor_override(1.0),
-                        ..default()
-                    }),
-                    ..default()
-                })
-                .set(AssetPlugin {
-                    file_path: assets_root().to_string_lossy().into_owned(),
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .set(WindowPlugin {
+                primary_window: Some(Window {
+                    title,
+                    resolution: WindowResolution::new(1280, 720).with_scale_factor_override(1.0),
                     ..default()
                 }),
-        )
-        .insert_resource(ClearColor(Color::srgb(0.06, 0.07, 0.09)))
+                ..default()
+            })
+            .set(preview_assets()),
+    );
+    configure_preview(&mut app, rigs, index);
+    app.run();
+}
+
+fn preview_assets() -> AssetPlugin {
+    AssetPlugin {
+        file_path: assets_root().to_string_lossy().into_owned(),
+        ..default()
+    }
+}
+
+fn configure_preview(app: &mut App, rigs: Vec<RigEntry>, index: usize) {
+    let initial = &rigs[index];
+    let current = initial
+        .animations
+        .iter()
+        .position(|animation| *animation == initial.default_animation)
+        .unwrap_or(0);
+    app.insert_resource(ClearColor(Color::srgb(0.06, 0.07, 0.09)))
         .insert_resource(DemoCatalog { rigs })
         .insert_resource(SelectedDemo {
             index,
@@ -96,9 +106,12 @@ fn main() {
             pending_animation: None,
         })
         .init_resource::<Previewer>()
-        .init_resource::<TimelineSnapshot>()
         .init_resource::<AnimationPanelState>()
-        .add_plugins(DragonBonesPlugin)
+        .add_plugins((DragonBonesPlugin, DragonBonesDebugPlugin))
+        .insert_resource(DragonBonesDebugConfig {
+            enabled: false,
+            ..default()
+        })
         .add_observer(on_rig_activated)
         .add_observer(on_animation_activated)
         .add_observer(on_timeline_click)
@@ -110,42 +123,87 @@ fn main() {
         .add_systems(Startup, setup)
         .add_systems(
             Update,
+            (handle_rig_keys, apply_selection, refresh_stress_clones)
+                .chain()
+                .before(DragonBonesSystems::Cleanup),
+        )
+        .add_systems(
+            Update,
             (
-                handle_rig_keys,
-                apply_selection,
+                initialize_preview,
                 handle_preview_keys,
                 handle_content_keys,
                 handle_animation_keys,
                 apply_animation_request,
+            )
+                .chain()
+                .after(DragonBonesSystems::Setup)
+                .before(DragonBonesSystems::Advance),
+        )
+        .add_systems(
+            Update,
+            (
                 sync_animation_panel,
-                refresh_stress_clones,
                 update_animation_hud,
                 update_rig_buttons,
                 update_animation_buttons,
                 update_control_labels,
                 update_timeline,
                 update_preview_status,
-                draw_debug_gizmos,
+                log_dragonbones_events,
             )
-                .chain(),
-        )
-        .add_systems(Update, log_dragonbones_events)
-        .run();
+                .chain()
+                .after(DragonBonesSystems::Advance),
+        );
 }
 
-/// Prints the animation events the adapter forwards into Bevy messages.
-///
-/// The demo logs every event at `info` so the bridge is visible while running;
-/// a real game would usually filter for `complete` / `frameEvent` / `soundEvent`.
-fn log_dragonbones_events(mut events: MessageReader<DragonBonesEvent>) {
+/// Apply controls only once the new instance accepts commands.
+fn initialize_preview(
+    mut ready: MessageReader<DragonBonesReadyEvent>,
+    preview: Res<Previewer>,
+    mut commands: MessageWriter<DragonBonesCommand>,
+) {
+    for event in ready.read() {
+        let entity = event.entity;
+        commands.write(DragonBonesCommand::set_loop(
+            entity,
+            if preview.looping { 0 } else { 1 },
+        ));
+        if preview.speed != 1.0 {
+            commands.write(DragonBonesCommand::set_speed(entity, preview.speed));
+        }
+        if preview.paused {
+            commands.write(DragonBonesCommand::pause(entity));
+        }
+    }
+}
+
+fn log_dragonbones_events(
+    mut events: MessageReader<DragonBonesEvent>,
+    mut failed: MessageReader<DragonBonesLoadFailedEvent>,
+    mut errors: MessageReader<DragonBonesCommandError>,
+) {
     for event in events.read() {
         info!(
-            "DragonBones event: {} (armature {:?}, name {:?}, bone {:?}, slot {:?})",
+            "DragonBones {} for {:?} (root {:?}, clip {:?}, state {:?}, name {:?})",
             event.event_type(),
-            event.armature,
+            event.entity,
+            event.root_entity,
+            event.animation,
+            event.state_id,
             event.event.name,
-            event.event.bone_name,
-            event.event.slot_name,
+        );
+    }
+    for failure in failed.read() {
+        error!(
+            "DragonBones {:?} on {:?}: {}",
+            failure.kind, failure.entity, failure.message
+        );
+    }
+    for error in errors.read() {
+        warn!(
+            "DragonBones {:?} on {:?}: {}",
+            error.kind, error.armature, error.message
         );
     }
 }
@@ -480,13 +538,10 @@ impl Default for Previewer {
     }
 }
 
-/// Latest playback position of the first animation state, refreshed every frame.
-#[derive(Resource, Default)]
-struct TimelineSnapshot {
-    animation: String,
-    current: f64,
-    total: f64,
-}
+// Keep the timeline scoped to the selected character, excluding copies
+// and nested armatures even when their ECS iteration order changes.
+type MainPlayer<'w, 's> =
+    Query<'w, 's, (Entity, &'static DragonBonesAnimationStatus), With<MainRig>>;
 
 /// Which rig the animation panel was built for; rebuilt when the rig changes.
 #[derive(Resource, Default)]
@@ -555,9 +610,6 @@ const TIMELINE_BG: Color = Color::srgba(0.15, 0.17, 0.21, 1.0);
 const TIMELINE_FILL: Color = Color::srgba(0.28, 0.55, 0.95, 1.0);
 const ANIM_SELECTED_BG: Color = Color::srgba(0.16, 0.42, 0.75, 0.9);
 const ANIM_TEXT: Color = Color::srgb(0.82, 0.82, 0.82);
-const BONE_LINE: Color = Color::srgb(0.15, 0.85, 0.9);
-const BONE_JOINT: Color = Color::srgb(1.0, 0.45, 0.2);
-const SLOT_JOINT: Color = Color::srgb(0.9, 0.3, 0.9);
 
 fn assets_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets")
@@ -1204,36 +1256,29 @@ fn on_animation_activated(
 fn on_timeline_click(
     click: On<PointerClick>,
     tracks: Query<(&ComputedNode, &UiGlobalTransform), With<TimelineTrack>>,
-    snapshot: Res<TimelineSnapshot>,
-    main: Query<Entity, With<MainRig>>,
+    main: MainPlayer,
     mut commands: MessageWriter<DragonBonesCommand>,
 ) {
     let Ok((computed, transform)) = tracks.get(click.entity) else {
         return;
     };
-    if snapshot.total <= 0.0 || snapshot.animation.is_empty() {
+    let Ok((root, status)) = main.single() else {
         return;
-    }
-    let Ok(root) = main.single() else {
+    };
+    if computed.size.x <= 0.0 || status.current().is_none_or(|s| s.total_time <= 0.) {
         return;
     };
     let (_, _, center) = transform.to_scale_angle_translation();
     let left = center.x - computed.size.x / 2.0;
     let fraction = ((click.pointer.position.x - left) / computed.size.x).clamp(0.0, 1.0) as f64;
-    let position = fraction * snapshot.total;
-    commands.write(DragonBonesCommand::seek(root, position));
-    info!(
-        "seek: {} to {position:.2}s ({:.0}%)",
-        snapshot.animation,
-        fraction * 100.0
-    );
+    commands.write(DragonBonesCommand::seek_progress(root, fraction));
 }
 
 fn on_play_pause_activated(
     activate: On<Activate>,
     buttons: Query<&PlayPauseButton>,
     mut preview: ResMut<Previewer>,
-    main: Query<Entity, With<MainRig>>,
+    main: MainPlayer,
     mut commands: MessageWriter<DragonBonesCommand>,
 ) {
     if buttons.get(activate.entity).is_err() {
@@ -1246,7 +1291,7 @@ fn on_speed_activated(
     activate: On<Activate>,
     buttons: Query<&SpeedButton>,
     mut preview: ResMut<Previewer>,
-    main: Query<Entity, With<MainRig>>,
+    main: MainPlayer,
     mut commands: MessageWriter<DragonBonesCommand>,
 ) {
     let Ok(button) = buttons.get(activate.entity) else {
@@ -1259,14 +1304,13 @@ fn on_loop_activated(
     activate: On<Activate>,
     buttons: Query<&LoopButton>,
     mut preview: ResMut<Previewer>,
-    snapshot: Res<TimelineSnapshot>,
-    main: Query<Entity, With<MainRig>>,
+    main: MainPlayer,
     mut commands: MessageWriter<DragonBonesCommand>,
 ) {
     if buttons.get(activate.entity).is_err() {
         return;
     }
-    toggle_loop(&mut preview, &snapshot, &main, &mut commands);
+    toggle_loop(&mut preview, &main, &mut commands);
 }
 
 fn on_debug_activated(
@@ -1299,7 +1343,7 @@ fn on_stress_activated(
 
 fn toggle_pause(
     preview: &mut Previewer,
-    main: &Query<Entity, With<MainRig>>,
+    main: &MainPlayer,
     commands: &mut MessageWriter<DragonBonesCommand>,
 ) {
     preview.paused = !preview.paused;
@@ -1307,7 +1351,7 @@ fn toggle_pause(
         "preview: {}",
         if preview.paused { "paused" } else { "playing" }
     );
-    if let Ok(root) = main.single() {
+    if let Ok((root, _)) = main.single() {
         commands.write(if preview.paused {
             DragonBonesCommand::pause(root)
         } else {
@@ -1319,21 +1363,20 @@ fn toggle_pause(
 fn adjust_speed(
     preview: &mut Previewer,
     direction: i8,
-    main: &Query<Entity, With<MainRig>>,
+    main: &MainPlayer,
     commands: &mut MessageWriter<DragonBonesCommand>,
 ) {
     let factor = if direction > 0 { 2.0 } else { 0.5 };
     preview.speed = (preview.speed * factor).clamp(0.125, 8.0);
     info!("preview: speed {:.3}x", preview.speed);
-    if let Ok(root) = main.single() {
+    if let Ok((root, _)) = main.single() {
         commands.write(DragonBonesCommand::set_speed(root, preview.speed));
     }
 }
 
 fn toggle_loop(
     preview: &mut Previewer,
-    snapshot: &TimelineSnapshot,
-    main: &Query<Entity, With<MainRig>>,
+    main: &MainPlayer,
     commands: &mut MessageWriter<DragonBonesCommand>,
 ) {
     preview.looping = !preview.looping;
@@ -1341,15 +1384,20 @@ fn toggle_loop(
         "preview: loop {}",
         if preview.looping { "on" } else { "off" }
     );
-    if let Ok(root) = main.single()
-        && !snapshot.animation.is_empty()
+    if let Ok((root, status)) = main.single()
+        && let Some(state) = status.current()
     {
-        let play_times = if preview.looping { -1 } else { 1 };
+        // Restart at the current position so Once means one pass even
+        // if the old loop already completed several passes.
         commands.write(DragonBonesCommand::play_config(
             root,
-            DragonBonesPlayConfig::new(snapshot.animation.clone())
-                .with_play_times(play_times)
-                .with_position(snapshot.current),
+            DragonBonesPlayConfig::new(&state.animation)
+                .with_play_times(if preview.looping { 0 } else { 1 })
+                .with_position(if state.completed {
+                    0.
+                } else {
+                    state.current_time
+                }),
         ));
     }
 }
@@ -1373,8 +1421,7 @@ fn handle_rig_keys(
 fn handle_preview_keys(
     keys: Res<ButtonInput<KeyCode>>,
     mut preview: ResMut<Previewer>,
-    snapshot: Res<TimelineSnapshot>,
-    main: Query<Entity, With<MainRig>>,
+    main: MainPlayer,
     mut commands: MessageWriter<DragonBonesCommand>,
 ) {
     if keys.just_pressed(KeyCode::Space) {
@@ -1387,7 +1434,7 @@ fn handle_preview_keys(
         adjust_speed(&mut preview, 1, &main, &mut commands);
     }
     if keys.just_pressed(KeyCode::KeyL) {
-        toggle_loop(&mut preview, &snapshot, &main, &mut commands);
+        toggle_loop(&mut preview, &main, &mut commands);
     }
     if keys.just_pressed(KeyCode::F1) {
         preview.debug_overlay = !preview.debug_overlay;
@@ -1409,86 +1456,42 @@ fn handle_preview_keys(
 /// command, exercising the same path a game would use for weapon/skin swaps.
 fn handle_content_keys(
     keys: Res<ButtonInput<KeyCode>>,
-    runtime: NonSend<DragonBonesRuntime>,
-    main: Query<Entity, With<MainRig>>,
-    instances: Query<&DragonBonesInstance>,
+    db: DragonBonesQuery,
+    main: MainPlayer,
     mut preview: ResMut<Previewer>,
     mut commands: MessageWriter<DragonBonesCommand>,
 ) {
-    if keys.just_pressed(KeyCode::F3) {
-        let Ok(root) = main.single() else {
-            return;
-        };
-        let Ok(instance) = instances.get(root) else {
-            return;
-        };
-        let Some(armature) = runtime.armature(instance.armature) else {
-            return;
-        };
+    let Ok((root, _)) = main.single() else { return };
+    if keys.just_pressed(KeyCode::F3)
+        && let Ok(slots) = db.slots(root)
+    {
         preview.flash = !preview.flash;
-        for slot in armature.get_slots() {
-            let mut color = slot.color_transform;
-            if preview.flash {
-                // Additive white flash; offsets are applied by the material
-                // uniform, so this exercises the E color-offset path.
-                color.red_offset = 0.55;
-                color.green_offset = 0.55;
-                color.blue_offset = 0.55;
-                color.alpha_offset = 0.0;
-            } else {
-                color.red_offset = 0.0;
-                color.green_offset = 0.0;
-                color.blue_offset = 0.0;
-                color.alpha_offset = 0.0;
+        for slot in slots {
+            let mut color = slot.color;
+            let offset = if preview.flash { 0.55 } else { 0. };
+            color.red_offset = offset;
+            color.green_offset = offset;
+            color.blue_offset = offset;
+            color.alpha_offset = 0.;
+            commands.write(DragonBonesCommand::set_slot_tint(root, slot.name, color));
+        }
+    }
+    if keys.just_pressed(KeyCode::F2)
+        && let Ok(slots) = db.slots(root)
+    {
+        for slot in slots.filter(|slot| slot.display_count > 1) {
+            // An override leaves the authored timeline index unchanged.
+            let current = (0..slot.display_count)
+                .find(|&i| slot.display_name(i) == slot.current_display_name())
+                .unwrap_or(slot.display_index.max(0) as usize);
+            let next = (current + 1) % slot.display_count;
+            if let Some(display) = slot.display_name(next) {
+                commands.write(DragonBonesCommand::replace_display(
+                    root, slot.name, display,
+                ));
+                break;
             }
-            commands.write(DragonBonesCommand::set_slot_tint(
-                root,
-                slot.slot_name.clone(),
-                color,
-            ));
         }
-        info!(
-            "content: color offset flash {}",
-            if preview.flash { "on" } else { "off" }
-        );
-        return;
-    }
-
-    if !keys.just_pressed(KeyCode::F2) {
-        return;
-    }
-    let Ok(root) = main.single() else {
-        return;
-    };
-    let Ok(instance) = instances.get(root) else {
-        return;
-    };
-    let Some(armature) = runtime.armature(instance.armature) else {
-        return;
-    };
-    for slot in armature.get_slots() {
-        if slot.display_frames.len() < 2 {
-            continue;
-        }
-        let current = slot.display_index.max(0) as usize % slot.display_frames.len();
-        let next = (current + 1) % slot.display_frames.len();
-        let Some(display_data) = slot.display_frames[next]
-            .raw_display_data
-            .as_ref()
-            .or(slot.display_frames[next].display_data.as_ref())
-        else {
-            continue;
-        };
-        commands.write(DragonBonesCommand::replace_display(
-            root,
-            slot.slot_name.clone(),
-            display_data.name.clone(),
-        ));
-        info!(
-            "content: slot `{}` display {} -> {}",
-            slot.slot_name, current, display_data.name
-        );
-        return;
     }
 }
 
@@ -1533,23 +1536,21 @@ fn apply_animation_request(
     catalog: Res<DemoCatalog>,
     mut selected: ResMut<SelectedDemo>,
     preview: Res<Previewer>,
-    main: Query<Entity, With<MainRig>>,
+    main: MainPlayer,
     mut commands: MessageWriter<DragonBonesCommand>,
 ) {
+    let Ok((root, _)) = main.single() else { return };
     let Some(next) = selected.pending_animation.take() else {
         return;
     };
     let Some(animation) = catalog.rigs[selected.index].animations.get(next) else {
         return;
     };
-    let Ok(root) = main.single() else {
-        return;
-    };
-    let play_times = if preview.looping { -1 } else { 1 };
-    commands.write(DragonBonesCommand::play_config(
-        root,
-        DragonBonesPlayConfig::new(animation.clone()).with_play_times(play_times),
-    ));
+    commands.write(if preview.looping {
+        DragonBonesCommand::play_loop(root, animation)
+    } else {
+        DragonBonesCommand::play_once(root, animation)
+    });
     selected.current = next;
     info!("animation: {animation}");
 }
@@ -1803,30 +1804,21 @@ fn update_control_labels(
 }
 
 fn update_timeline(
-    runtime: NonSend<DragonBonesRuntime>,
-    instances: Query<&DragonBonesInstance>,
-    mut snapshot: ResMut<TimelineSnapshot>,
+    main: MainPlayer,
     mut fills: Query<&mut Node, With<TimelineFill>>,
     mut labels: Query<&mut Text, With<TimelineLabel>>,
 ) {
-    let mut current = 0.0;
-    let mut total = 0.0;
-    let mut animation = String::new();
-    if let Some(instance) = instances.iter().next()
-        && let Some(armature) = runtime.armature(instance.armature)
-        && let Some((_, state)) = armature.animation.states().next()
-    {
-        current = state.current_time();
-        total = state.total_time();
-        animation = state.animation_name.clone();
-    }
-    let fraction = if total > 0.0 {
-        (current / total).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let current = main.single().ok().and_then(|(_, status)| status.current());
+    let (animation, current, total, fraction) = current.map_or(("", 0., 0., 0.), |s| {
+        (
+            s.animation.as_str(),
+            s.current_time,
+            s.total_time,
+            s.progress() as f32,
+        )
+    });
     for mut node in &mut fills {
-        node.width = Val::Percent(fraction as f32 * 100.0);
+        node.width = Val::Percent(fraction * 100.0);
     }
     let label = format!(
         "{animation}   {current:.2} / {total:.2}s  ({:.0}%)",
@@ -1837,15 +1829,13 @@ fn update_timeline(
             text.0 = label.clone();
         }
     }
-    snapshot.animation = animation;
-    snapshot.current = current;
-    snapshot.total = total;
 }
 
 fn update_preview_status(
     time: Res<Time>,
-    runtime: NonSend<DragonBonesRuntime>,
-    instances: Query<&DragonBonesInstance>,
+    db: DragonBonesQuery,
+    main: MainPlayer,
+    mut debug: ResMut<DragonBonesDebugConfig>,
     mut preview: ResMut<Previewer>,
     mut texts: Query<&mut Text, With<PreviewStatusText>>,
 ) {
@@ -1858,11 +1848,12 @@ fn update_preview_status(
             instant
         };
     }
-    let bones = instances
-        .iter()
-        .next()
-        .and_then(|instance| runtime.armature(instance.armature))
-        .map_or(0, |armature| armature.bones.len());
+    let bones = main
+        .single()
+        .ok()
+        .and_then(|(root, _)| db.bone_count(root).ok())
+        .unwrap_or(0);
+    debug.enabled = preview.debug_overlay;
     let status = format!(
         "fps {:.0} | speed {:.3}x | loop {} | {} | bones {bones} | gizmos {} | flash {} | stress {}",
         preview.fps,
@@ -1880,50 +1871,96 @@ fn update_preview_status(
     }
 }
 
-fn draw_debug_gizmos(
-    mut gizmos: Gizmos,
-    preview: Res<Previewer>,
-    runtime: NonSend<DragonBonesRuntime>,
-    rigs: Query<(&DragonBonesInstance, &GlobalTransform)>,
-) {
-    if !preview.debug_overlay {
-        return;
-    }
-    for (instance, root) in &rigs {
-        let Some(armature) = runtime.armature(instance.armature) else {
-            continue;
-        };
-        for bone in &armature.bones {
-            let matrix = &bone.base.global_transform_matrix;
-            let joint = root
-                .transform_point(Vec3::new(matrix.tx as f32, matrix.ty as f32, 0.0))
-                .truncate();
-            gizmos.circle_2d(Isometry2d::from_translation(joint), 1.8, BONE_JOINT);
-            if let Some(parent) = bone.parent {
-                let parent_matrix = &armature.bones[parent.index()].base.global_transform_matrix;
-                let parent_joint = root
-                    .transform_point(Vec3::new(
-                        parent_matrix.tx as f32,
-                        parent_matrix.ty as f32,
-                        0.0,
-                    ))
-                    .truncate();
-                gizmos.line_2d(parent_joint, joint, BONE_LINE);
-            }
-        }
-        for slot in armature.get_slots() {
-            let matrix = &slot.global_transform_matrix;
-            let joint = root
-                .transform_point(Vec3::new(matrix.tx as f32, matrix.ty as f32, 0.0))
-                .truncate();
-            gizmos.circle_2d(Isometry2d::from_translation(joint), 1.2, SLOT_JOINT);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn preview_switches_every_rig_and_reports_the_main_timeline() {
+        use bevy::camera::RenderTarget;
+        use bevy::render::render_resource::TextureFormat;
+        use bevy::window::ExitCondition;
+        use bevy::winit::WinitPlugin;
+        use std::time::Instant;
+        let rigs = discover_rigs().unwrap();
+        let count = rigs.len();
+        let mut app = App::new();
+        app.add_plugins(
+            DefaultPlugins
+                .set(preview_assets())
+                .set(WindowPlugin {
+                    primary_window: None,
+                    exit_condition: ExitCondition::DontExit,
+                    ..default()
+                })
+                .disable::<WinitPlugin>(),
+        );
+        configure_preview(&mut app, rigs, 0);
+        app.add_systems(
+            Startup,
+            (|mut images: ResMut<Assets<Image>>, mut cameras: Query<&mut RenderTarget>| {
+                let image = images.add(Image::new_target_texture(
+                    640,
+                    360,
+                    TextureFormat::Rgba8UnormSrgb,
+                    None,
+                ));
+                *cameras.single_mut().unwrap() = RenderTarget::Image(image.into());
+            })
+            .after(setup),
+        );
+        app.finish();
+        app.cleanup();
+
+        for index in 0..count {
+            app.world_mut().resource_mut::<SelectedDemo>().pending = Some(index);
+            let start = Instant::now();
+            loop {
+                app.update();
+                if let Some(err) = app
+                    .world()
+                    .resource::<Messages<DragonBonesLoadFailedEvent>>()
+                    .iter_current_update_messages()
+                    .next()
+                {
+                    panic!("rig {index} failed to load: {err:?}");
+                }
+                assert!(
+                    app.world()
+                        .resource::<Messages<DragonBonesCommandError>>()
+                        .is_empty()
+                );
+                let mut query = app.world_mut().query_filtered::<(&DragonBonesAnimationStatus, &DragonBonesTextureStatus), With<MainRig>>();
+                if let Ok((status, textures)) = query.single(app.world())
+                    && textures.is_ready()
+                {
+                    let clip = &app.world().resource::<DemoCatalog>().rigs[index].default_animation;
+                    let state = status.current().unwrap();
+                    assert_eq!(&state.animation, clip);
+                    if state.total_time > 0. {
+                        assert_eq!(state.play_times, 0);
+                    }
+                    let mut labels = app
+                        .world_mut()
+                        .query_filtered::<&Text, With<TimelineLabel>>();
+                    let clip = &app.world().resource::<DemoCatalog>().rigs[index].default_animation;
+                    assert!(labels.single(app.world()).unwrap().0.starts_with(clip));
+                    break;
+                }
+                assert!(start.elapsed().as_secs() < 15, "rig {index} did not load");
+            }
+            if index == 0 {
+                let mut preview = app.world_mut().resource_mut::<Previewer>();
+                preview.debug_overlay = true;
+                preview.stress = true;
+                app.update();
+                let mut copies = app.world_mut().query_filtered::<Entity, With<StressRig>>();
+                assert_eq!(copies.iter(app.world()).count(), STRESS_COPIES.len());
+                app.world_mut().resource_mut::<Previewer>().stress = false;
+            }
+        }
+    }
 
     #[test]
     fn discovers_every_rig_under_assets() {

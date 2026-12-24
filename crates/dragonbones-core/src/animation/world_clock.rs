@@ -1,11 +1,11 @@
 //! Runtime clock arena (`WorldClock.ts`).
 //!
-//! - [`WorldClock::update_time`] follows `WorldClock.ts:97-155`: NaN -> 0,
+//! - `WorldClock::update_time` follows `WorldClock.ts:97-155`: NaN -> 0,
 //!   negative sentinel -> wall-clock delta, time scale, zero early-out, and the
 //!   signed member dt.
 //! - `WorldClock.ts:168-254` (`contains` / `add` / `remove` / `clear` / clock
 //!   setter) does **not** guard against clock-parent cycles. Rust
-//!   [`ClockArena::attach_clock`] rejects them before mutating state; this is a
+//!   `ClockArena::attach_clock` rejects them before mutating state; this is a
 //!   deliberate limitation vs. the official implementation (D-4.33, distinct
 //!   from the AnimationState graph guard D-4.32).
 //! - [`ClockArena`] has no delete operation, so a valid [`ClockId`] never

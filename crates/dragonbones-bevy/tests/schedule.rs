@@ -350,3 +350,100 @@ fn sync_writes_are_visible_to_systems_ordered_after_it() {
         "probe after sync",
     );
 }
+
+#[test]
+fn moving_a_paused_root_preserves_mesh_assets_until_the_pose_changes() {
+    use dragonbones_bevy::{DragonBonesCommand, DragonBonesSyncConfig};
+
+    let mut app = test_app();
+    let (skeleton, atlas) = install_assets(
+        &mut app,
+        "Rooster_Ani/Rooster_Ani_ske.json",
+        "Rooster_Ani/Rooster_Ani_tex.json",
+    );
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_secs_f64(1. / 60.),
+    ));
+    let root = app
+        .world_mut()
+        .spawn(DragonBonesArmature {
+            skeleton,
+            atlas,
+            armature_name: "armatureName".into(),
+            animation: Some("rooster_eat_anim".into()),
+        })
+        .id();
+    app.update();
+    app.world_mut()
+        .write_message(DragonBonesCommand::pause(root));
+    for _ in 0..5 {
+        app.update();
+    }
+
+    let (_, slots) = instance(&app, root);
+    let mut cursor = app
+        .world()
+        .resource::<Messages<AssetEvent<Mesh>>>()
+        .get_cursor_current();
+    let mut modified = |app: &App| {
+        cursor
+            .read(app.world().resource::<Messages<AssetEvent<Mesh>>>())
+            .filter(|event| matches!(event, AssetEvent::Modified { .. }))
+            .count()
+    };
+    // Disabling the optimization and the first frame after re-enabling it
+    // must both force a complete update, including the weighted vertices.
+    for (skip, full) in [(true, false), (false, true), (true, true), (true, false)] {
+        app.world_mut()
+            .resource_mut::<DragonBonesSyncConfig>()
+            .skip_clean_armatures = skip;
+        app.world_mut()
+            .get_mut::<Transform>(root)
+            .unwrap()
+            .translation += Vec3::new(0.5, 1., 2.);
+        app.update();
+        for &slot in &slots {
+            assert_affine_close(
+                app.world().get::<GlobalTransform>(slot).unwrap().affine(),
+                expected_world(&app, root, slot),
+                "root motion",
+            );
+        }
+        let writes = modified(&app);
+        assert_eq!(writes > 0, full, "skip={skip}, writes={writes}");
+    }
+    // A missing asset still needs rebuilding during a transform-only frame.
+    let skinned = slots
+        .into_iter()
+        .find(|&entity| {
+            app.world()
+                .get::<DragonBonesSlotVisual>(entity)
+                .unwrap()
+                .kind
+                == SlotRenderKind::ArmatureSpace
+        })
+        .unwrap();
+    let old = app.world().get::<Mesh2d>(skinned).unwrap().0.id();
+    app.world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .remove(old)
+        .unwrap();
+    app.world_mut()
+        .get_mut::<Transform>(root)
+        .unwrap()
+        .translation
+        .x += 1.;
+    app.update();
+    let restored = app.world().get::<Mesh2d>(skinned).unwrap().0.id();
+    assert_ne!(old, restored);
+    assert!(app.world().resource::<Assets<Mesh>>().contains(restored));
+    assert_eq!(modified(&app), 0, "other skinned slots should stay clean");
+
+    app.world_mut()
+        .write_message(DragonBonesCommand::resume(root));
+    app.update();
+    assert!(
+        modified(&app) > 0,
+        "resuming must update the skinned positions"
+    );
+}

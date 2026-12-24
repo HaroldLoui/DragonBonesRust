@@ -10,7 +10,7 @@
 
 use super::bone::Bone;
 use super::constraint::Constraint;
-use super::frame_cache::FrameCache;
+use super::frame_cache::{ActiveCache, FrameCache, LocalPoseCache};
 use super::i_armature_proxy::ArmatureProxy;
 use super::slot::{Slot, SlotUpdateCtx};
 use super::{ArmatureIdx, BoneIdx, ConstraintIdx, DisplayHandle, RuntimeCtx, SlotIdx};
@@ -129,6 +129,7 @@ pub struct Armature {
     pub runtime_cache_frame_rate: f64,
     /// 阶段 6：per-Armature 缓存帧（D-6.1）。
     pub frame_cache: FrameCache,
+    local_poses: Option<Box<LocalPoseCache>>,
     /// 对齐 `_alpha`（Armature.ts:88），`_onClear` = 1.0（:166）。
     pub alpha: f64,
     /// 对齐 `_globalAlpha`（Armature.ts:92），`_onClear` = 1.0（:167）。
@@ -175,6 +176,9 @@ impl Armature {
         display: DisplayHandle,
     ) -> Self {
         let armature_name = armature_name.into();
+        let model = data.armatures.get(&armature_name);
+        let bone_count = model.map_or(0, |data| data.sorted_bones.len());
+        let slot_count = model.map_or(0, |data| data.sorted_slots.len());
         let mut armature = Self {
             idx,
             data,
@@ -192,17 +196,21 @@ impl Armature {
             cache_frame_index: -1,   // :165
             runtime_cache_frame_rate: 0.0,
             frame_cache: FrameCache::default(),
-            alpha: 1.0,                    // :166
-            global_alpha: 1.0,             // :167
-            bones: Vec::new(),             // :168
-            slots: SlotStorage::default(), // :169
-            constraints: Vec::new(),       // :170
-            actions: Vec::new(),           // :171
-            animation: Animation::new(),   // :173
-            proxy,                         // :174
-            display,                       // :175
-            parent: None,                  // :180
-            clock: None,                   // :116
+            local_poses: None,
+            alpha: 1.0,                            // :166
+            global_alpha: 1.0,                     // :167
+            bones: Vec::with_capacity(bone_count), // :168
+            slots: SlotStorage {
+                entries: Vec::with_capacity(slot_count),
+                draw_order: Vec::with_capacity(slot_count),
+            }, // :169
+            constraints: Vec::new(),               // :170
+            actions: Vec::new(),                   // :171
+            animation: Animation::new(),           // :173
+            proxy,                                 // :174
+            display,                               // :175
+            parent: None,                          // :180
+            clock: None,                           // :116
         };
         armature.proxy.db_init(idx); // Armature.ts:288
         armature.animation.init(
@@ -239,7 +247,11 @@ impl Armature {
         self.clock
     }
 
-    /// 对齐 `Armature.cacheFrameRate` getter（Armature.ts:765-767）。
+    /// 返回配置的缓存帧率。当前播放是否使用缓存取决于姿势能否复用。
+    ///
+    /// 单个宿主动画淡入完成、权重为 1、无遮罩、非叠加、重置默认姿势且允许
+    /// 控制显示时才使用完整姿势缓存。其他状态按实际时间求值，帧号为 `-1`。
+    /// 与 DragonBonesJS 的兼容性差异见 `docs/model_mapping.md` D-6.20。
     #[must_use]
     pub fn cache_frame_rate(&self) -> f64 {
         self.runtime_cache_frame_rate
@@ -444,7 +456,7 @@ impl Armature {
         draw_order: &[SlotIdx],
         world: &mut RuntimeCtx<'_>,
     ) {
-        for animation_name in animation.take_child_animation_requests() {
+        for animation_name in animation.drain_child_requests() {
             for id in draw_order {
                 let slot = &slots[id.index()];
                 let Some(child_idx) = slot.child_armature else {
@@ -492,7 +504,13 @@ impl Armature {
         self.lock_update = true; // :300 上锁（TS 中 :302/:306 的 warn-return 不解锁——
         // Rust 该两分支不可达，见方法文档偏差）
 
-        let prev_cache_frame_index = self.cache_frame_index; // :311 先存旧缓存帧号
+        // A seek or a new animation can reuse the same numeric frame index.
+        // Invalidate before taking the snapshot used to skip unchanged poses.
+        let last_frame = self.cache_frame_index;
+        if self.animation.take_cache_frame_invalidation() {
+            self.cache_frame_index = -1;
+        }
+        let mut prev_cache_frame_index = self.cache_frame_index;
         // 局部量预取：解构后 `self` 不可用（`cache_frame_rate()` 读 `armature_data()`）
         let cache_frame_rate = self.cache_frame_rate();
         let armature_idx = self.idx;
@@ -522,6 +540,7 @@ impl Armature {
             parent,
             cache_frame_index,
             frame_cache,
+            local_poses,
             bones,
             slots:
                 SlotStorage {
@@ -538,10 +557,26 @@ impl Armature {
         } = self;
 
         // ---- ② 更新动画（:312-313）----
-        if animation.take_cache_frame_invalidation() {
+        let mut active_cache = if frame_cache.animations.is_empty() {
+            None
+        } else {
+            animation
+                .cache_animation_name()
+                .and_then(|name| frame_cache.animations.get_mut(name))
+        };
+        // A live state can leave the cache without changing clips. Invalidate
+        // before advancing, even if a zero weight stops timeline evaluation.
+        if active_cache.is_none() {
+            // Resolve the last cached local transforms before a partial pose
+            // updates its selected bones, while the previous rows are bound.
+            if let Ok(frame) = usize::try_from(last_frame)
+                && let Some(local) = local_poses.as_ref()
+            {
+                local.restore(bones, frame);
+            }
             *cache_frame_index = -1;
         }
-        let fade_events = {
+        {
             let mut animation_context = AnimationUpdateCtx {
                 armature_idx,
                 armature_data,
@@ -551,7 +586,14 @@ impl Armature {
                 constraints,
                 actions,
                 cache_frame_index,
-                frame_cache: Some(frame_cache),
+                frame_cache: active_cache.as_deref_mut().map(|rows| {
+                    ActiveCache::new(
+                        rows,
+                        &mut local_poses.get_or_insert_with(Box::default).variants,
+                        *flip_x,
+                        *flip_y,
+                    )
+                }),
                 alpha_dirty,
                 slots_dirty,
                 z_order_dirty,
@@ -563,21 +605,17 @@ impl Armature {
                 parent_inherit_time_scale,
                 &mut animation_context,
                 world,
-            )
-        };
+            );
+            if animation_context
+                .frame_cache
+                .is_some_and(|cache| cache.switched)
+            {
+                // A full loop or a flip may need a different row at the same index.
+                prev_cache_frame_index = -1;
+            }
+        }
         if animation.take_cache_frame_invalidation() {
             *cache_frame_index = -1;
-        }
-        for (event, event_active) in fade_events {
-            let event_type = event.event_type();
-            if event_active && proxy.has_db_event_listener(event_type) {
-                let event_object = EventObject {
-                    event_type: event_type.to_owned(),
-                    armature: Some(armature_idx),
-                    ..EventObject::default()
-                };
-                world.buffer_event(event_object);
-            }
         }
         Self::process_child_animation_requests(animation, slots, draw_order, world);
 
@@ -641,6 +679,20 @@ impl Armature {
 
         // ---- ⑤⑥ 骨骼与插槽更新（:341-350）----
         if *cache_frame_index < 0 || *cache_frame_index != prev_cache_frame_index {
+            let frame = usize::try_from(*cache_frame_index).ok();
+            // On entry a hit skips even the one-shot reset axes. Restore
+            // those local poses before a later miss recomputes a child from
+            // its moving parent. Consecutive hits need only global matrices.
+            if prev_cache_frame_index < 0
+                && let Some(index) = frame
+                && active_cache
+                    .as_ref()
+                    .is_some_and(|cache| cache.cached_frames[index])
+                && let Some(local) = local_poses.as_ref()
+            {
+                local.restore(bones, index);
+            }
+
             // 阶段 6：PathConstraint 预推进（官方在 root 的 Bone.update 内触发；
             // Rust 在骨循环前完成 root.updateByConstraint + path.update，
             // 随后 Bone.update 见 localDirty=false 保留矩阵。D-6.5）。
@@ -694,7 +746,22 @@ impl Armature {
                     cache_frame_rate,
                     cache_frames: &mut frame_cache.frames,
                 };
-                slot.update(*cache_frame_index, &mut slot_ctx, world);
+                // A display controller can leave this slot on a different
+                // display even while the rest of the clip uses a full pose.
+                let slot_frame = frame.filter(|_| slot.display_controller.is_none());
+                let pending = slot_frame.and_then(|index| {
+                    let entry = active_cache.as_deref_mut()?.pending_slot(index, slot)?;
+                    Some((entry, index))
+                });
+                slot.update(slot_frame.map_or(-1, |i| i as i32), &mut slot_ctx, world);
+                if let Some((entry, index)) = pending
+                    && let Some(row) = &slot.cached_frame_indices
+                {
+                    *entry = row[index];
+                }
+            }
+            if let (Some(cache), Some(index)) = (active_cache, frame) {
+                cache.finish_frame(index, bones, local_poses.get_or_insert_with(Box::default));
             }
         }
 
@@ -835,6 +902,7 @@ impl Armature {
         self.cache_frame_index = -1; // :165
         self.runtime_cache_frame_rate = 0.0;
         self.frame_cache = FrameCache::default();
+        self.local_poses = None;
         self.alpha = 1.0; // :166
         self.global_alpha = 1.0; // :167
         self.bones.clear(); // :168（成员已 on_clear；drop = 随 arena 回收）

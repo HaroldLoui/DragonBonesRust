@@ -1,7 +1,6 @@
 //! BoneAll/Translate/Rotate/Scale plus bone-target blend axes.
 
 use crate::animation::AnimationUpdateCtx;
-use crate::animation::blend_state::BlendStateKind;
 use crate::animation::timeline_states::{TimelineInstance, TimelineTarget};
 use crate::core::enums::TimelineType;
 
@@ -27,7 +26,7 @@ pub(crate) fn blend_transform(
                 [0.0, 0.0, 0.0, 0.0, 1.0, 1.0]
             } else {
                 let mut values = [0.0; 6];
-                values.copy_from_slice(&timeline.results[..6]);
+                values.copy_from_slice(&timeline.results()[..6]);
                 values
             };
             let scale = context.armature_data.scale;
@@ -98,8 +97,8 @@ pub(crate) fn blend_auxiliary(
     blend_dirty: u32,
     is_blend_dirty: bool,
 ) {
-    match timeline.blend_key.as_ref().map(|key| key.kind) {
-        Some(BlendStateKind::BoneAlpha) => {
+    match timeline.timeline_type {
+        TimelineType::BoneAlpha => {
             let TimelineTarget::Bone(target) = timeline.target else {
                 return;
             };
@@ -121,7 +120,7 @@ pub(crate) fn blend_auxiliary(
             }
             timeline.base.dirty = false;
         }
-        Some(BlendStateKind::Surface) => {
+        TimelineType::Surface => {
             super::surface::blend(timeline, context, blend_weight, blend_dirty, is_blend_dirty);
         }
         _ => {}
@@ -132,7 +131,7 @@ fn pose_or_result(timeline: &TimelineInstance, pose_value: f64, index: usize) ->
     if timeline.is_pose {
         pose_value
     } else {
-        timeline.results.get(index).copied().unwrap_or(pose_value)
+        timeline.results().get(index).copied().unwrap_or(pose_value)
     }
 }
 
@@ -174,7 +173,7 @@ mod tests {
             timeline.update_values(0.0, 1, 3, Some(action)),
             Some((true, true))
         );
-        assert_eq!(timeline.results, vec![15.0, 30.0, 40.0, 50.0, 3.0, 4.0]);
+        assert_eq!(timeline.results(), vec![15.0, 30.0, 40.0, 50.0, 3.0, 4.0]);
 
         let mut fixture = CtxFixture::new(ArmatureData {
             scale: 2.0,
@@ -219,7 +218,7 @@ mod tests {
             timeline.update_values(0.0, 1, 3, Some(action)),
             Some((true, true))
         );
-        assert_eq!(timeline.results, vec![5.0, 6.0]);
+        assert_eq!(timeline.results(), vec![5.0, 6.0]);
 
         let mut fixture = CtxFixture::new(ArmatureData::default());
         fixture.bones.push(Bone {
@@ -261,12 +260,7 @@ mod tests {
             timeline.update_values(0.0, 1, 3, Some(action_time(1.0, TimelinePlayState::Play))),
             Some((true, true))
         );
-        approx(timeline.results[0], 1.5);
-        timeline.blend_key = Some(crate::animation::blend_state::BlendStateKey {
-            kind: crate::animation::blend_state::BlendStateKind::BoneAlpha,
-            target_name: "bone".into(),
-        });
-
+        approx(timeline.results()[0], 1.5);
         let mut fixture = CtxFixture::new(ArmatureData::default());
         fixture.bones.push(Bone {
             idx: BoneIdx(0),
@@ -308,11 +302,11 @@ mod tests {
         );
         assert_eq!(timeline.base.frame_index, 1);
         approx(
-            timeline.differences[0],
+            timeline.differences()[0],
             crate::geom::transform::normalize_radian(-5.5),
         );
         approx(
-            timeline.differences[1],
+            timeline.differences()[1],
             crate::geom::transform::normalize_radian(-2.0),
         );
     }

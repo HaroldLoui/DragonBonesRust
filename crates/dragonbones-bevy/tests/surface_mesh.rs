@@ -102,6 +102,10 @@ fn atlas_json() -> Value {
 }
 
 fn app_with_surface_rig(animated: bool) -> (App, Entity) {
+    app_with_data(skeleton_json(animated), animated)
+}
+
+fn app_with_data(data: Value, animated: bool) -> (App, Entity) {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
         .add_plugins(AssetPlugin::default())
@@ -109,7 +113,7 @@ fn app_with_surface_rig(animated: bool) -> (App, Entity) {
         .add_plugins(DragonBonesPlugin);
 
     let skeleton_data = ObjectDataParser::default()
-        .parse_dragon_bones_data(&skeleton_json(animated), 1.0)
+        .parse_dragon_bones_data(&data, 1.0)
         .expect("synthetic skeleton parses");
     let mut atlas_data = TextureAtlasData::default();
     assert!(
@@ -222,6 +226,57 @@ fn surface_mesh_vertices_are_warped_by_the_surface_matrix() {
         .affine();
     assert!(global.translation.x.abs() < 1e-6);
     assert!(global.translation.y.abs() < 1e-6);
+}
+
+#[test]
+fn interior_surface_motion_invalidates_a_stationary_slot() {
+    use dragonbones_core::armature::bone::BoneRuntime;
+
+    let mut data = skeleton_json(false);
+    let surface = &mut data["armature"][0]["bone"][2];
+    surface["segmentX"] = 2.into();
+    surface["segmentY"] = 2.into();
+    surface["vertices"] = json!([
+        -200, -200, 0, -200, 200, -200, -200, 0, 0, 0, 200, 0, -200, 200, 0, 200, 200, 200
+    ]);
+    let (mut app, root) = app_with_data(data, false);
+    let armature = app
+        .world()
+        .get::<DragonBonesInstance>(root)
+        .unwrap()
+        .armature;
+    let before = positions(&slot_mesh(&app, root));
+    {
+        let mut runtime = app
+            .world_mut()
+            .get_non_send_mut::<dragonbones_bevy::DragonBonesRuntime>()
+            .unwrap();
+        let arm = runtime.factory.armature_mut(armature);
+        arm.animation.reset();
+        let id = arm.get_bone("surf").unwrap();
+        let bone = &mut arm.bones[id.index()];
+        let matrix = bone.global_transform_matrix;
+        let BoneRuntime::Surface(surface) = &mut bone.runtime else {
+            panic!("expected surface")
+        };
+        // The four corners used to fit the global matrix stay fixed.
+        surface.deform_vertices[8] = 40.0;
+        bone.invalid_update();
+        runtime.factory.advance_one(armature, 0.0);
+        assert_eq!(
+            runtime.factory.armature(armature).bones[id.index()].global_transform_matrix,
+            matrix
+        );
+    }
+    app.world_mut().run_schedule(PostUpdate);
+    let actual = positions(&slot_mesh(&app, root));
+    app.world_mut()
+        .resource_mut::<dragonbones_bevy::DragonBonesSyncConfig>()
+        .skip_clean_armatures = false;
+    app.world_mut().run_schedule(PostUpdate);
+    let expected = positions(&slot_mesh(&app, root));
+    assert_ne!(expected, before);
+    assert_eq!(actual, expected);
 }
 
 #[test]

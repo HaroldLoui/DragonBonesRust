@@ -9,17 +9,17 @@
 //! 主要对齐点（行号基准 = `DragonBonesJS/DragonBones/src/dragonBones/factory/BaseFactory.ts`）：
 //! - [`BuildArmaturePackage`]：1017-1027
 //! - [`BaseFactory::parse_dragon_bones_data`] / [`BaseFactory::parse_texture_atlas_data`]：353-373 / 402-409
-//! - [`BaseFactory::fill_build_armature_package`]：110-166（skin 回退两怪癖）
-//! - [`BaseFactory::_build_bones`] / [`BaseFactory::_build_slots`] / [`BaseFactory::_build_constraints`]：168-173 / 177-224 / 226-252
-//! - [`BaseFactory::_build_child_armature`] / [`BaseFactory::_get_slot_display`]：254-256 / 258-322
+//! - `BaseFactory::fill_build_armature_package`：110-166（skin 回退两怪癖）
+//! - `BaseFactory::_build_bones` / `BaseFactory::_build_slots` / `BaseFactory::_build_constraints`：168-173 / 177-224 / 226-252
+//! - `BaseFactory::_build_child_armature` / `BaseFactory::_get_slot_display`：254-256 / 258-322
 //! - [`BaseFactory::build_armature`]：701-716（F3.11 收尾 `invalidUpdate` + `advanceTime(0.0)`）
 
 use crate::animation::world_clock::{
     AnimatableHandle, ClockArena, ClockError, ClockId, MemberToken, WorldClock, wall_clock_seconds,
 };
 use crate::armature::{
-    Armature, ArmatureIdx, ArmatureProxy, Bone, Constraint, DisplayHandle, NullArmatureProxy,
-    NullSlotAdapter, RuntimeCtx, RuntimeCtxError, Slot, SlotIdx,
+    Armature, ArmatureIdx, ArmatureProxy, Bone, BoneIdx, Constraint, DisplayHandle,
+    NullArmatureProxy, NullSlotAdapter, RuntimeCtx, RuntimeCtxError, Slot, SlotIdx,
 };
 use crate::core::enums::ConstraintType;
 use crate::event::{EventDispatcher, EventObject};
@@ -29,6 +29,7 @@ use crate::model::{
 };
 use crate::parser::ObjectDataParser;
 use indexmap::IndexMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -39,8 +40,7 @@ use std::sync::Arc;
 /// Rust 形态与 TS 的差异（均为 D-3.3 名字解析/所有权约束）：
 /// - `data` 存 `Arc<DragonBonesData>`（共享、解析后不可变）；
 /// - `armature: ArmatureData`（对象引用）→ 存 `armature_name`，经 [`Self::armature`] 惰性解析；
-/// - `skin` 存**克隆**：fill ④ 怪癖允许 skin 来自**另一份** DragonBonesData（不改写
-///   `dataName`/`data`，笔记 A.3-④），单纯名字引用覆盖不了跨 data 场景。
+/// - 默认皮肤由 `data` 借用。显式覆盖的皮肤可能来自另一份数据，保留其共享显示对象。
 pub struct BuildArmaturePackage {
     /// TS `dataName`（:1021，初始 `""`；fill ② autoSearch 命中时被改写成实际命中的
     /// key——`_getSlotDisplay` 与递归子骨架都用**改写后**的名字，:130/:138）。
@@ -54,8 +54,7 @@ pub struct BuildArmaturePackage {
     /// TS `armature: ArmatureData`（:1024；`_buildBones/_buildSlots/_buildConstraints`
     /// 全部读 `dataPackage.armature.*`）。
     pub armature_name: String,
-    /// TS `skin: SkinData | null`（:1025，初始 null；fill 成功时**通常**非 null——
-    /// `armatureData.defaultSkin` 自身为 null 时保持 None → `_buildSlots` 180 早退）。
+    /// 显式覆盖的皮肤。None 时从当前骨架借用默认皮肤。
     pub skin: Option<SkinData>,
 }
 
@@ -106,7 +105,7 @@ pub struct BaseFactory {
     /// steady-state `advance_time` does not allocate for clock paths.
     clock_path_scratch: Vec<ClockId>,
     /// Scratch member snapshot for clock traversal (allocation-free steady state).
-    clock_members_scratch: Vec<(usize, MemberToken)>,
+    clock_members_scratch: Vec<Vec<(usize, MemberToken)>>,
     /// 全局事件管理器（JS `_eventManager`）；SOUND double-dispatch target.
     event_manager: Option<Box<dyn EventDispatcher>>,
     /// 子骨架 proxy 工厂。未设置时沿用 `NullArmatureProxy`（与 jsdump
@@ -776,7 +775,7 @@ impl BaseFactory {
         let mut skin: Option<SkinData> = None;
 
         // ④ TS:144-156
-        if !skin_name.is_empty() {
+        if !skin_name.is_empty() && armature_data.default_skin.as_deref() != Some(skin_name) {
             skin = armature_data.get_skin(skin_name).cloned(); // :145
             if skin.is_none() && self.auto_search {
                 // :146（仅 skin 仍 null 时回退）
@@ -796,15 +795,7 @@ impl BaseFactory {
             }
         }
 
-        if skin.is_none() {
-            // TS:158-160 → armatureData.defaultSkin
-            skin = armature_data
-                .default_skin
-                .as_deref()
-                .and_then(|default_name| armature_data.get_skin(default_name))
-                .cloned();
-        }
-
+        // TS:158-160 的默认皮肤回退在 _build_slots 中按需借用。
         Some(BuildArmaturePackage {
             data_name,                                          // TS:138
             texture_atlas_name: texture_atlas_name.to_string(), // TS:139 原样透传
@@ -877,6 +868,49 @@ impl BaseFactory {
                 index,
             },
         ))
+    }
+
+    /// Refresh active and inactive display frames on one registered page.
+    /// The caller must advance the armature once after changing its textures.
+    pub fn refresh_atlas_page(&mut self, id: ArmatureIdx, atlas_name: &str, page: usize) {
+        let Some(data) = self
+            .atlas_map
+            .get(atlas_name)
+            .and_then(|pages| pages.get(page))
+        else {
+            return;
+        };
+        let Some(Some(armature)) = self.armatures.get_mut(id.index()) else {
+            return;
+        };
+        // Let Slot::update consume texture changes even if the paused
+        // playhead lands on exactly the same cached pose.
+        armature.cache_frame_index = -1;
+        for slot in armature.slots.iter_mut() {
+            for index in 0..slot.display_frames.len() {
+                let frame = &slot.display_frames[index];
+                let Some(atlas) = frame
+                    .texture_atlas
+                    .as_ref()
+                    .filter(|at| at.name == atlas_name && at.index == page)
+                else {
+                    continue;
+                };
+                let Some(texture) = frame
+                    .texture_data
+                    .as_ref()
+                    .and_then(|old| data.textures.get(&old.name))
+                else {
+                    continue;
+                };
+                slot.replace_shared_texture(
+                    Some(Arc::clone(texture)),
+                    data.scale,
+                    Some(atlas.clone()),
+                    index as i32,
+                );
+            }
+        }
     }
 
     /// Re-resolves one slot's current texture from its recorded atlas page.
@@ -978,7 +1012,7 @@ impl BaseFactory {
     ///
     /// 官方 `dispose` 不做清场：`_lockUpdate = true` 后 `_dragonBones.bufferObject(this)`，
     /// 真正 `_onClear` 由下一次全局 `DragonBones.advanceTime` 开头的 `_objects` flush
-    /// 执行（Armature.ts:122-180）。Rust 的 [`Self::flush_recycles`] 承担同一时机。
+    /// 执行（Armature.ts:122-180）。Rust 的 `Self::flush_recycles` 承担同一时机。
     ///
     /// 可观察效果（测试见 `tests/lifecycle.rs`）：
     /// - 本帧内 `armature(idx)` 仍可查询、仍挂在 clock 成员表里，但 `advance_one`
@@ -1283,6 +1317,9 @@ impl BaseFactory {
                 | DisplayKind::Path { .. } => None,
             });
         slot.replace_display(handle, display_index);
+        // The cached bone pose remains valid. Only the early-out for the
+        // current frame must be invalidated to flush slot display changes.
+        armature.cache_frame_index = -1;
         true
     }
 
@@ -1429,7 +1466,18 @@ impl BaseFactory {
             }
             replacements.push((slot_index, displays.map(<[_]>::to_vec)));
         }
-        let mut success = false;
+        // A failed cross-data lookup must not erase the target when override
+        // is enabled. Only clear unmatched slots as part of a successful swap.
+        if !replacements.iter().any(|(_, displays)| displays.is_some()) {
+            return false;
+        }
+        // Skin membership controls slot cache eligibility. Rebind even when
+        // the next tick lands on the same cached frame (e.g. while paused).
+        if self.armature(armature_idx).cache_frame_rate() > 0.0 {
+            self.armature_mut(armature_idx)
+                .animation
+                .mark_animation_dirty();
+        }
         for (slot_index, displays) in replacements {
             if let Some(displays) = displays {
                 // 先解析纹理（不可变借用），再拿槽的可变借用。
@@ -1444,7 +1492,23 @@ impl BaseFactory {
                 let armature = self.armature_mut(armature_idx);
                 let slot = &mut armature.slots[slot_index];
                 slot.set_display_frame_count(displays.len());
+                // The low-level setter mirrors TS and only truncates the
+                // vector. Refresh a presentation whose frame disappeared.
+                if slot
+                    .display_frame
+                    .is_some_and(|index| index >= displays.len())
+                {
+                    slot.invalid_update();
+                }
                 for (index, (display, texture)) in displays.into_iter().zip(textures).enumerate() {
+                    // A skin supplies a complete replacement for each selected
+                    // frame. An earlier named override would still win when
+                    // resolving its pivot, geometry or bounding box.
+                    if slot.display_frames[index].display_data.take().is_some()
+                        && slot.display_index == index as i32
+                    {
+                        slot.display_data_dirty = true;
+                    }
                     let index = index as i32;
                     slot.replace_shared_raw_display(display.clone(), index);
                     if let Some((texture, atlas_scale, atlas)) = texture {
@@ -1459,13 +1523,13 @@ impl BaseFactory {
                     });
                     slot.replace_display(handle, index);
                 }
-                success = true;
             } else if is_override {
-                let armature = self.armature_mut(armature_idx);
-                armature.slots[slot_index].set_display_frame_count(0);
+                let slot = &mut self.armature_mut(armature_idx).slots[slot_index];
+                slot.set_display_frame_count(0);
+                slot.invalid_update();
             }
         }
-        success
+        true
     }
 
     /// 对齐 `BaseFactory.replaceAnimation`（BaseFactory.ts:939-984）的 animation map
@@ -1477,15 +1541,18 @@ impl BaseFactory {
         target_armature_name: &str,
         is_override: bool,
     ) -> bool {
-        let target_data = self
-            .get_armature_data(target_armature_name, db_name)
-            .cloned();
-        let Some(target_data) = target_data else {
+        let Some((data, source_name)) =
+            self.resolve_dragon_bones_data(db_name, target_armature_name)
+        else {
+            return false;
+        };
+        let data = Arc::clone(data);
+        let Some(target_data) = data.get_armature(target_armature_name) else {
             return false;
         };
         self.armature_mut(armature_idx)
             .animation
-            .replace_animations(target_data.animations.clone(), is_override);
+            .replace_from_armature(&data, target_data, is_override);
 
         // 对齐 TS：按目标 skin 的同槽 display 找 child armature data，递归替换。
         let children: Vec<(ArmatureIdx, String)> = {
@@ -1514,7 +1581,7 @@ impl BaseFactory {
                 .collect()
         };
         for (child, name) in children {
-            self.replace_animation(child, db_name, &name, is_override);
+            self.replace_animation(child, &source_name, &name, is_override);
         }
         true
     }
@@ -1530,9 +1597,17 @@ impl BaseFactory {
     /// - TS:170 按 `boneData.type` 选池对象 `Bone`/`Surface`——Rust 单 `Bone` 结构 +
     ///   [`Bone::init`] 内按 `BoneKind` 分派 Surface 载荷（bone.rs 既定）。
     /// - TS 无 add 调用（注册在 `Bone.init` 内 TS:358 `_addBone`）→ Rust 刻意差异：
-    ///   `init` 不 push（只预置 idx），显式 `armature.add_bone`（bone.rs 方法文档，二选一）。
-    fn _build_bones(&self, data_package: &BuildArmaturePackage, armature: &mut Armature) {
+    ///   本函数借助构建时的名称索引完成去重，按拓扑序直接追加。
+    fn _build_bones<'a>(
+        &self,
+        data_package: &'a BuildArmaturePackage,
+        armature: &mut Armature,
+    ) -> FxHashMap<&'a str, BoneIdx> {
         let armature_data = data_package.armature(); // TS:169 dataPackage.armature.sortedBones
+        let mut resolved = FxHashMap::with_capacity_and_hasher(
+            armature_data.sorted_bones.len(),
+            Default::default(),
+        );
         for bone_name in &armature_data.sorted_bones {
             let Some(bone_data) = armature_data.bones.get(bone_name) else {
                 // sorted_bones 由 addBone/sortBones 维护 → 正常必命中（防御）
@@ -1542,10 +1617,27 @@ impl BaseFactory {
                 );
                 continue;
             };
-            let mut bone = Bone::default(); // TS:170 借池对象（Rust：Default = _onClear 复位态）
-            bone.init(bone_data, armature.idx, &armature.bones); // TS:171（不 push，idx 预置）
-            armature.add_bone(bone); // TS:358 `_addBone` → Rust 显式 push
+            let parent = bone_data
+                .parent
+                .as_deref()
+                .and_then(|s| resolved.get(s))
+                .copied();
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                resolved.entry(bone_data.name.as_str())
+            {
+                let mut bone = Bone::default();
+                bone.init_resolved(bone_data, armature.idx, &armature.bones, parent);
+                entry.insert(bone.idx);
+                armature.bones.push(bone);
+            } else {
+                log::warn!(
+                    "duplicate bone `{}` in armature `{}`",
+                    bone_data.name,
+                    armature.armature_name
+                );
+            }
         }
+        resolved
     }
 
     /// 对齐 `_buildConstraints(dataPackage, armature)`（BaseFactory.ts:226-252）。
@@ -1591,14 +1683,9 @@ impl BaseFactory {
     /// `slot.rs` DisplayFrame 文档既定）→ **无需**把数据先收集进临时 Vec。
     ///
     /// 要点（与 TS 行行对应）：
-    /// 1. **180-182 早退**：`currentSkin` 或 `defaultSkin` 任一为 null → 整个函数返回，
-    ///    **连 `_buildSlot` 循环都不进**（该 armature 一个槽都不建；能触发的是
-    ///    `armatureData.defaultSkin === null` 的数据）。
-    /// 2. **184-195 合并 = 按槽名整组覆盖**（:193 `skinSlots[k] = displays`，**不是**逐
-    ///    元素 merge）：default 先全拷；current 的同名 key 整组替换（current 覆盖），
-    ///    没出现的槽保留 default。TS `currentSkin !== defaultSkin` 是对象身份短路
-    ///    （纯优化）→ Rust 用**值不等**判定：同对象 ⟹ 克隆值相等 ⟹ 同样跳过；
-    ///    不同对象但内容相等时“整组覆盖等值数组”无行为差异（后续消费方全按值读）。
+    /// 1. **180-182** 无默认皮肤时不构建槽。
+    /// 2. **184-195** 按槽名整组覆盖。显式皮肤缺少该槽才回退到默认皮肤，
+    ///    保留空数组和显式空显示，避免复制默认皮肤或构造临时合并表。
     /// 3. **197-199**：遍历 `sortedSlots`（槽创建序 = 排序序，非 skin 键序）；
     ///    `displayDatas` 按 `slotData.name in skinSlots` 判定。
     /// 4. **202-219 逐帧**：`set_display_frame_count` → `replace_raw_display_data`
@@ -1612,11 +1699,13 @@ impl BaseFactory {
     ///    （不是 force——笔记 A.5-9 行号勘误）：先同步 `_animationDisplayIndex` 并以其
     ///    作去重闸，再 clamp（`displayFrames` 长度 0 → 恒 -1，即“槽不在任何皮肤”时
     ///    displayIndex 落 -1，`Slot.update` 提前返回）。
-    fn _build_slots(&mut self, data_package: &BuildArmaturePackage, armature: &mut Armature) {
+    fn _build_slots(
+        &mut self,
+        data_package: &BuildArmaturePackage,
+        armature: &mut Armature,
+        bone_indices: &FxHashMap<&str, BoneIdx>,
+    ) {
         // TS:178-182 早退（要点 1）
-        let Some(current_skin) = data_package.skin.as_ref() else {
-            return;
-        };
         let armature_data = data_package.armature();
         let Some(default_skin) = armature_data
             .default_skin
@@ -1626,56 +1715,54 @@ impl BaseFactory {
             return; // TS:179-180 `defaultSkin === null`
         };
 
-        // TS:184-195 skinSlots 合并（要点 2）
-        let mut skin_slots: IndexMap<&str, &[Option<Arc<DisplayData>>]> = IndexMap::new();
-        for (slot_name, displays) in &default_skin.displays {
-            skin_slots.insert(slot_name.as_str(), displays.as_slice()); // :185-188（引用无深拷贝）
-        }
-        if current_skin != default_skin {
-            // :190 TS 对象身份短路 → Rust 值不等（等价性见方法文档要点 2）
-            for (slot_name, displays) in &current_skin.displays {
-                skin_slots.insert(slot_name.as_str(), displays.as_slice()); // :191-194 整组替换
-            }
-        }
-
         // TS:199 `_buildSlot`（三抽象之一）入参所需的图集缩放（见 texture_atlas_scale 文档）
         let texture_atlas_scale =
             self.texture_atlas_scale(&data_package.texture_atlas_name, &data_package.data_name);
 
-        // TS:197 遍历 sortedSlots
-        for slot_name in &armature_data.sorted_slots {
-            let Some(slot_data) = armature_data.slots.get(slot_name) else {
-                // sorted_slots 由 addSlot 维护 → 正常必命中（防御）
-                log::warn!(
-                    "slot `{}` in sortedSlots missing from slots map (BaseFactory.ts:197)",
-                    slot_name
-                );
-                continue;
+        // add_slot appends unique entries in model order. Avoid hashing every
+        // slot twice on the usual path, but honor explicitly reordered data.
+        let in_order = armature_data
+            .sorted_slots
+            .iter()
+            .eq(armature_data.slots.keys());
+        let mut seen = FxHashSet::default();
+        for (index, slot_name) in armature_data.sorted_slots.iter().enumerate() {
+            let slot_data = if in_order {
+                &armature_data.slots[index]
+            } else {
+                let Some(slot) = armature_data.slots.get(slot_name) else {
+                    log::warn!("slot `{slot_name}` in sortedSlots missing from slots map");
+                    continue;
+                };
+                if !seen.insert(slot.name.as_str()) {
+                    log::warn!(
+                        "duplicate slot `{}` in armature `{}`",
+                        slot.name,
+                        armature.armature_name
+                    );
+                    continue;
+                }
+                slot
             };
 
             // TS:198 `slotData.name in skinSlots ? skinSlots[slotData.name] : null`
-            let display_datas = skin_slots.get(slot_name.as_str()).copied();
+            let display_datas = data_package
+                .skin
+                .as_ref()
+                .and_then(|skin| skin.get_displays(slot_name))
+                .or_else(|| default_skin.get_displays(slot_name));
 
-            // TS:199 `_buildSlot(...)`——NullFactory `new NullSlot` + `s.init(..., {}, {})`
-            // （笔记 A.12）→ Rust `Slot::new` + NullSlotAdapter 内联（文件尾 TODO 阶段7）
-            let slot = Slot::new(
+            let mut slot = Slot::default();
+            slot.init_resolved(
                 slot_data,
                 armature,
+                bone_indices.get(slot_data.parent.as_str()).copied(),
                 texture_atlas_scale,
-                DisplayHandle::Raw, // 对应 jsdump NullSlot 的 raw 显示占位
-                DisplayHandle::Mesh,
+                (DisplayHandle::Raw, DisplayHandle::Mesh),
                 Box::new(NullSlotAdapter),
             );
-            let slot_idx = slot.idx; // `Slot::init` 预置（= push 后的下标）
-            armature.add_slot(slot); // TS:665 `armature._addSlot(this)`（init 内）→ Rust 显式 push
-            if !armature
-                .slots
-                .last()
-                .is_some_and(|pushed| pushed.idx == slot_idx)
-            {
-                // add_slot 拒绝重名（防御；sortedSlots 正常无重复 → 极少触发）
-                continue;
-            }
+            let slot_idx = slot.idx;
+            armature.slots.push(slot);
 
             if let Some(display_datas) = display_datas {
                 // Slot identities index creation-order storage.
@@ -1982,8 +2069,8 @@ impl BaseFactory {
         armature.texture_atlas_name = data_package.texture_atlas_name.clone();
 
         // TS:709-711 固定顺序
-        self._build_bones(&data_package, &mut armature);
-        self._build_slots(&data_package, &mut armature);
+        let bone_indices = self._build_bones(&data_package, &mut armature);
+        self._build_slots(&data_package, &mut armature, &bone_indices);
         self._build_constraints(&data_package, &mut armature);
 
         // TS:712-713（F3.11：先 invalidUpdate(null, true) 再 advanceTime(0.0)，
@@ -2139,9 +2226,9 @@ impl BaseFactory {
         member_time: f64,
         mut advance: impl FnMut(&mut Self, AnimatableHandle, f64),
     ) -> Result<(), ClockError> {
-        let mut snapshot = std::mem::take(&mut self.clock_members_scratch);
+        let mut snapshot = self.clock_members_scratch.pop().unwrap_or_default();
         let Some(clock) = self.clocks.get(clock_id) else {
-            self.clock_members_scratch = snapshot;
+            self.clock_members_scratch.push(snapshot);
             return Err(ClockError::InvalidClockId);
         };
         clock.member_snapshot_into(&mut snapshot);
@@ -2159,7 +2246,7 @@ impl BaseFactory {
         if let Some(clock) = self.clocks.get_mut(clock_id) {
             clock.compact();
         }
-        self.clock_members_scratch = snapshot;
+        self.clock_members_scratch.push(snapshot);
         Ok(())
     }
 

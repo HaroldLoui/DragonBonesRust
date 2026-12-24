@@ -3,7 +3,7 @@
 //! D-4.35 (pending registration): official `SlotZIndexTimelineState` keeps
 //! `slot._zIndex` as a JS `number` and can accumulate fractional tween values
 //! (`TimelineState.ts:843/846`), while the stage-3 runtime type is `i32`.
-//! The truncation in [`blend`] is an intentional, documented divergence until
+//! The truncation in `blend` is an intentional, documented divergence until
 //! the runtime type is revisited (stage 6 review; no asset currently ships
 //! SlotZIndex data).
 
@@ -79,7 +79,7 @@ pub(crate) fn update_direct(
                     .get(&slot.slot_name)
                     .map_or(ColorTransform::default(), |data| data.color)
             } else {
-                color_from_results(&timeline.results)
+                color_from_results(timeline.results())
             };
             let mut changed = false;
             if fade_state != FadeState::Complete || sub_fade_state != SubFadeState::Fading {
@@ -135,7 +135,7 @@ pub(crate) fn blend(
             let value = if timeline.is_pose {
                 1.0
             } else {
-                timeline.results.first().copied().unwrap_or(1.0)
+                timeline.results().first().copied().unwrap_or(1.0)
             };
             if blend_dirty > 1 {
                 slot.alpha += value * blend_weight;
@@ -158,7 +158,7 @@ pub(crate) fn blend(
                     .get(&slot.slot_name)
                     .map_or(0.0, |data| data.z_index)
             } else {
-                timeline.results.first().copied().unwrap_or(0.0)
+                timeline.results().first().copied().unwrap_or(0.0)
             };
             // D-4.35 关闭：官方 `_zIndex` 是 number，时间轴可产生小数；
             // 不再截断为 i32（`TimelineState.ts:843/846`）。
@@ -303,7 +303,7 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            approx(timeline.results[index], want);
+            approx(timeline.results()[index], want);
         }
     }
 
@@ -323,7 +323,7 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            approx(timeline.results[index], want);
+            approx(timeline.results()[index], want);
         }
     }
 
@@ -379,7 +379,7 @@ mod tests {
             timeline.update_values(0.0, 1, 3, Some(action_time(0.5, TimelinePlayState::Play))),
             Some((true, true))
         );
-        approx(timeline.results[0], 0.65);
+        approx(timeline.results()[0], 0.65);
 
         let (mut fixture, mut slot) = slot_fixture();
         slot.alpha = 0.9;
@@ -416,7 +416,7 @@ mod tests {
             timeline.update_values(0.0, 1, 3, Some(action_time(0.5, TimelinePlayState::Play))),
             Some((true, true))
         );
-        approx(timeline.results[0], 3.5);
+        approx(timeline.results()[0], 3.5);
 
         let (mut fixture, mut slot) = slot_fixture();
         slot.z_index = 10.0;
