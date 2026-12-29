@@ -1,14 +1,16 @@
-//! Color offset (DragonBones `ColorTransform` offsets) uses a per-slot material.
+//! Color offset (DragonBones `ColorTransform` offsets) travels in the mesh
+//! vertex attribute `ATTRIBUTE_COLOR_OFFSET` so slots keep sharing one material.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use bevy::asset::{AssetApp, AssetPlugin};
+use bevy::mesh::VertexAttributeValues;
 use bevy::prelude::*;
 use bevy::sprite_render::MeshMaterial2d;
 use dragonbones_bevy::{
-    AtlasAsset, DragonBonesArmature, DragonBonesInstance, DragonBonesMaterial, DragonBonesPlugin,
-    DragonBonesRuntime, DragonBonesSlot, SkeletonAsset,
+    ATTRIBUTE_COLOR_OFFSET, AtlasAsset, DragonBonesArmature, DragonBonesInstance,
+    DragonBonesMaterial, DragonBonesPlugin, DragonBonesRuntime, DragonBonesSlot, SkeletonAsset,
 };
 use dragonbones_core::model::TextureAtlasData;
 use dragonbones_core::parser::ObjectDataParser;
@@ -78,22 +80,33 @@ fn spawn_dragon(app: &mut App) -> (Entity, dragonbones_core::armature::ArmatureI
     (root, instance.armature, slot_entity)
 }
 
-fn material_offset(app: &App, slot: Entity) -> Vec4 {
-    let handle = app
+fn mesh_offset(app: &App, slot: Entity) -> Vec4 {
+    let handle = &app.world().get::<Mesh2d>(slot).expect("slot mesh").0;
+    let mesh = app
         .world()
+        .resource::<Assets<Mesh>>()
+        .get(handle)
+        .expect("mesh asset");
+    let Some(VertexAttributeValues::Float32x4(offsets)) = mesh.attribute(ATTRIBUTE_COLOR_OFFSET)
+    else {
+        panic!("missing ATTRIBUTE_COLOR_OFFSET on slot mesh");
+    };
+    assert!(!offsets.is_empty());
+    let first = offsets[0];
+    assert!(offsets.iter().all(|value| *value == first));
+    Vec4::from_array(first)
+}
+
+fn slot_material_id(app: &App, slot: Entity) -> AssetId<DragonBonesMaterial> {
+    app.world()
         .get::<MeshMaterial2d<DragonBonesMaterial>>(slot)
         .expect("slot material")
         .0
-        .clone();
-    app.world()
-        .resource::<Assets<DragonBonesMaterial>>()
-        .get(&handle)
-        .expect("material asset")
-        .color_offset
+        .id()
 }
 
 #[test]
-fn color_offset_uses_a_per_slot_material_and_clears_back_to_shared() {
+fn color_offset_uses_vertex_attribute_without_splitting_shared_material() {
     for share in [false, true] {
         check_color_offset(share);
     }
@@ -114,13 +127,19 @@ fn check_color_offset(share: bool) {
     let peer = app.world_mut().spawn(request).id();
     app.update();
     let peer_slot = app.world().get::<DragonBonesInstance>(peer).unwrap().slots[0];
-    let original = app.world().get::<Mesh2d>(slot_entity).unwrap().0.id();
+    let original_mesh = app.world().get::<Mesh2d>(slot_entity).unwrap().0.id();
+    let shared_material = slot_material_id(&app, slot_entity);
     assert_eq!(
-        original == app.world().get::<Mesh2d>(peer_slot).unwrap().0.id(),
+        original_mesh == app.world().get::<Mesh2d>(peer_slot).unwrap().0.id(),
         share
     );
+    assert_eq!(slot_material_id(&app, peer_slot), shared_material);
+    assert_eq!(
+        app.world().resource::<Assets<DragonBonesMaterial>>().len(),
+        1
+    );
     let _ = app.world().get::<DragonBonesSlot>(slot_entity).unwrap();
-    assert_eq!(material_offset(&app, slot_entity), Vec4::ZERO);
+    assert_eq!(mesh_offset(&app, slot_entity), Vec4::ZERO);
 
     {
         let mut runtime = app
@@ -137,15 +156,32 @@ fn check_color_offset(share: bool) {
         slot.color_transform.alpha_offset = 0.25;
     }
     app.update();
-    assert_eq!(material_offset(&app, peer_slot), Vec4::ZERO);
+    assert_eq!(mesh_offset(&app, peer_slot), Vec4::ZERO);
     assert_eq!(
-        app.world().get::<Mesh2d>(slot_entity).unwrap().0.id(),
-        original
+        slot_material_id(&app, slot_entity),
+        shared_material,
+        "non-zero color offset must keep the shared material"
     );
-    let offset = material_offset(&app, slot_entity);
+    assert_eq!(
+        app.world().resource::<Assets<DragonBonesMaterial>>().len(),
+        1
+    );
+    if !share {
+        assert_eq!(
+            app.world().get::<Mesh2d>(slot_entity).unwrap().0.id(),
+            original_mesh
+        );
+    } else {
+        assert_ne!(
+            app.world().get::<Mesh2d>(slot_entity).unwrap().0.id(),
+            app.world().get::<Mesh2d>(peer_slot).unwrap().0.id(),
+            "writing a color offset must copy-on-write a pooled mesh"
+        );
+    }
+    let offset = mesh_offset(&app, slot_entity);
     assert!(
         (offset.x - 0.5).abs() < 1e-6 && (offset.w - 0.25).abs() < 1e-6,
-        "offset uniform: {offset:?}"
+        "vertex color offset: {offset:?}"
     );
 
     {
@@ -163,9 +199,10 @@ fn check_color_offset(share: bool) {
         slot.color_transform.alpha_offset = 0.0;
     }
     app.update();
+    assert_eq!(mesh_offset(&app, slot_entity), Vec4::ZERO);
+    assert_eq!(slot_material_id(&app, slot_entity), shared_material);
     assert_eq!(
-        material_offset(&app, slot_entity),
-        Vec4::ZERO,
-        "clearing the offset must return the slot to the shared material"
+        app.world().resource::<Assets<DragonBonesMaterial>>().len(),
+        1
     );
 }

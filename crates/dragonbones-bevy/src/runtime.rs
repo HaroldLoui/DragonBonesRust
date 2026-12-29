@@ -88,9 +88,6 @@ pub(crate) struct ArmatureBinding {
     /// Extra `(data, atlas)` registrations made by cross-data skin replacement;
     /// released with the armature.
     pub(crate) extra_registrations: Vec<(String, String)>,
-    /// Per-slot materials created for non-zero color offsets (not shared, so
-    /// they are not in `materials`).
-    pub(crate) dynamic_materials: Vec<Handle<DragonBonesMaterial>>,
     /// Root affine written by the last sync, used for the armature-level dirty
     /// check.
     pub(crate) last_root: Option<Affine3A>,
@@ -676,9 +673,6 @@ fn cleanup_armatures(
             for key in &binding.materials {
                 material_cache.release(*key, &mut materials);
             }
-            for material in &binding.dynamic_materials {
-                materials.remove(material.id());
-            }
             for (data_key, atlas_key) in &binding.extra_registrations {
                 runtime.release_data(data_key, atlas_key);
             }
@@ -723,7 +717,6 @@ struct SpawnedSlots {
     slot_entities: Vec<Entity>,
     owned_slots: Vec<(Entity, Handle<Mesh>)>,
     material_keys: HashSet<MaterialKey>,
-    dynamic_materials: Vec<Handle<DragonBonesMaterial>>,
 }
 
 /// Spawns one entity per slot of `armature_idx` under `parent`.
@@ -751,7 +744,6 @@ fn spawn_armature_slots(
     }
     let mut slot_entities = Vec::with_capacity(armature.slots.len());
     let mut owned_slots = vec![(Entity::PLACEHOLDER, Handle::default()); armature.slots.len()];
-    let mut dynamic_materials = Vec::new();
     // One shared material per (atlas page, blend mode) used by this armature;
     // the key set is what cleanup releases.
     let mut armature_materials: HashMap<MaterialKey, Handle<DragonBonesMaterial>> = HashMap::new();
@@ -763,26 +755,13 @@ fn spawn_armature_slots(
         let (atlas_image, atlas_size) = &atlas_pages[page_index];
         let blend = DragonBonesBlend::from_core(slot.blend_mode);
         let color_offset = crate::math::slot_color_offset(slot);
-        let (material, offset_material) = if color_offset == Vec4::ZERO {
-            let key = MaterialKey::new(atlas_image, blend);
-            let material = if let Some(material) = armature_materials.get(&key) {
-                material.clone()
-            } else {
-                let material = material_cache.acquire(atlas_image, blend, materials);
-                armature_materials.insert(key, material.clone());
-                material
-            };
-            (material, None)
+        let key = MaterialKey::new(atlas_image, blend);
+        let material = if let Some(material) = armature_materials.get(&key) {
+            material.clone()
         } else {
-            // Non-zero offsets cannot use the shared material: make a
-            // per-slot material whose uniform is updated in place.
-            let material = materials.add(DragonBonesMaterial {
-                texture: atlas_image.clone(),
-                blend,
-                color_offset,
-            });
-            dynamic_materials.push(material.clone());
-            (material.clone(), Some(material))
+            let material = material_cache.acquire(atlas_image, blend, materials);
+            armature_materials.insert(key, material.clone());
+            material
         };
         let (entity, mesh) = render::spawn_slot(
             commands,
@@ -798,7 +777,6 @@ fn spawn_armature_slots(
             *atlas_size,
             armature_scale,
             color_offset,
-            offset_material,
         );
         slot_entities.push(entity);
         owned_slots[slot.idx.index()] = (entity, mesh);
@@ -808,7 +786,6 @@ fn spawn_armature_slots(
         slot_entities,
         owned_slots,
         material_keys,
-        dynamic_materials,
     })
 }
 
@@ -927,7 +904,6 @@ fn spawn_child_armatures(
                 textures_dirty: true,
                 slots: spawned.owned_slots,
                 materials: spawned.material_keys,
-                dynamic_materials: spawned.dynamic_materials,
                 dragon_bones_key: db_key,
                 atlas_sets: HashMap::from([(atlas_key.clone(), Arc::clone(atlas_pages))]),
                 extra_registrations: Vec::new(),
@@ -1022,7 +998,6 @@ impl Builder<'_> {
                 textures_dirty: true,
                 slots: spawned.owned_slots,
                 materials: spawned.material_keys,
-                dynamic_materials: spawned.dynamic_materials,
                 dragon_bones_key: db_key,
                 atlas_sets: HashMap::from([(atlas_key.clone(), Arc::clone(&atlas_pages))]),
                 extra_registrations: Vec::new(),

@@ -10,8 +10,8 @@ use dragonbones_core::model::{GeometryData, TextureData};
 
 use crate::blend::DragonBonesBlend;
 use crate::image_pool::{ImageMeshPool, ImageQuad};
-use crate::material::DragonBonesMaterial;
-use crate::math::slot_color;
+use crate::material::{ATTRIBUTE_COLOR_OFFSET, DragonBonesMaterial};
+use crate::math::{slot_color, slot_color_offset};
 use crate::runtime::DragonBonesSlot;
 
 /// What kind of geometry the adapter created for a slot.
@@ -158,11 +158,9 @@ pub struct DragonBonesSlotVisual {
     /// Last color baked into the mesh's `ATTRIBUTE_COLOR`; the slot only rewrites
     /// vertex colors when this changes.
     pub color: Color,
-    /// Last color offset applied by the slot's material.
+    /// Last color offset baked into the mesh's `ATTRIBUTE_COLOR_OFFSET`; the
+    /// slot only rewrites vertex offsets when this changes.
     pub color_offset: Vec4,
-    /// Dedicated material for a non-zero color offset (shared materials always
-    /// carry zero offset). Removed with the armature.
-    pub(crate) offset_material: Option<Handle<DragonBonesMaterial>>,
     pub(crate) weighted: Option<WeightedMeshData>,
     pub(crate) unskinned: Option<UnskinnedMeshData>,
 }
@@ -191,6 +189,24 @@ pub(crate) fn apply_vertex_color(mesh: &mut Mesh, color: Color) {
     }
 }
 
+/// Bakes a uniform additive color offset into the mesh's
+/// [`ATTRIBUTE_COLOR_OFFSET`] vertex attribute so slots with non-zero offsets
+/// keep sharing the same [`DragonBonesMaterial`].
+pub(crate) fn apply_vertex_color_offset(mesh: &mut Mesh, color_offset: Vec4) {
+    let value = color_offset.to_array();
+    let vertex_count = mesh
+        .attribute(Mesh::ATTRIBUTE_POSITION)
+        .map_or_else(|| mesh.count_vertices(), VertexAttributeValues::len);
+    if let Some(VertexAttributeValues::Float32x4(offsets)) =
+        mesh.attribute_mut(ATTRIBUTE_COLOR_OFFSET)
+        && offsets.len() == vertex_count
+    {
+        offsets.fill(value);
+    } else {
+        mesh.insert_attribute(ATTRIBUTE_COLOR_OFFSET, vec![value; vertex_count]);
+    }
+}
+
 /// Spawn one slot entity under the armature root.
 ///
 /// Returns the spawned entity and the mesh handle so the runtime can release the
@@ -210,7 +226,6 @@ pub(crate) fn spawn_slot(
     atlas_size: UVec2,
     armature_scale: f64,
     color_offset: Vec4,
-    offset_material: Option<Handle<DragonBonesMaterial>>,
 ) -> (Entity, Handle<Mesh>) {
     // Preserve the image branch explicitly. An unskinned mesh may have
     // exactly the same layout and still receive deform writes later.
@@ -220,7 +235,13 @@ pub(crate) fn spawn_slot(
         && let Some(texture) = slot.texture_data.as_ref()
     {
         let quad = image_quad(slot, texture, atlas_size);
-        let handle = pool.acquire(meshes, atlas_image.id(), quad, slot_color(slot));
+        let handle = pool.acquire(
+            meshes,
+            atlas_image.id(),
+            quad,
+            slot_color(slot),
+            color_offset,
+        );
         (handle, SlotRenderKind::Local, None, None)
     } else {
         let (mesh, kind, weighted, unskinned) =
@@ -248,7 +269,6 @@ pub(crate) fn spawn_slot(
                 content_hash: crate::hash::slot_visual_hash(slot),
                 color: slot_color(slot),
                 color_offset,
-                offset_material,
                 weighted,
                 unskinned,
             },
@@ -259,8 +279,9 @@ pub(crate) fn spawn_slot(
 
 /// Build the mesh and any per-frame skinning data for a slot.
 ///
-/// The mesh already carries the slot's current color as vertex colors; see
-/// [`apply_vertex_color`].
+/// The mesh already carries the slot's current color and additive offset as
+/// vertex attributes; see [`apply_vertex_color`] and
+/// [`apply_vertex_color_offset`].
 pub(crate) fn build_slot_visual(
     slot: &Slot,
     armature: &Armature,
@@ -275,6 +296,7 @@ pub(crate) fn build_slot_visual(
     let (mut mesh, kind, weighted, unskinned) =
         build_slot_geometry(slot, armature, atlas_size, armature_scale);
     apply_vertex_color(&mut mesh, slot_color(slot));
+    apply_vertex_color_offset(&mut mesh, slot_color_offset(slot));
     (mesh, kind, weighted, unskinned)
 }
 
@@ -900,26 +922,29 @@ mod tests {
         let mut pool = ImageMeshPool::default();
         let mut meshes = Assets::default();
         let mut slot = Slot::default();
-        let mut bind = |texture: &TextureData, pivot, color| {
+        let mut bind = |texture: &TextureData, pivot, color, offset| {
             slot.pivot_x = pivot;
             let quad = image_quad(&slot, texture, UVec2::splat(32));
-            pool.acquire(&mut meshes, AssetId::default(), quad, color)
+            pool.acquire(&mut meshes, AssetId::default(), quad, color, offset)
         };
         let mut texture = synthetic_texture(false);
         texture.region.height = texture.region.width;
-        let original = bind(&texture, 0., Color::WHITE);
-        let duplicate = bind(&texture, 0., Color::linear_rgba(1., 1., 1., 1.));
+        let original = bind(&texture, 0., Color::WHITE, Vec4::ZERO);
+        let duplicate = bind(&texture, 0., Color::linear_rgba(1., 1., 1., 1.), Vec4::ZERO);
         assert_eq!(original, duplicate);
-        let tint = bind(&texture, 0., Color::linear_rgba(0.5, 1., 1., 1.));
-        let alpha = bind(&texture, 0., Color::linear_rgba(1., 1., 1., 0.5));
-        let shifted = bind(&texture, 1., Color::WHITE);
+        let tint = bind(&texture, 0., Color::linear_rgba(0.5, 1., 1., 1.), Vec4::ZERO);
+        let alpha = bind(&texture, 0., Color::linear_rgba(1., 1., 1., 0.5), Vec4::ZERO);
+        let offset = bind(&texture, 0., Color::WHITE, Vec4::new(0.5, 0., 0., 0.));
+        let shifted = bind(&texture, 1., Color::WHITE, Vec4::ZERO);
         texture.rotated = true; // Square region: only the UVs change.
-        let rotated = bind(&texture, 0., Color::WHITE);
+        let rotated = bind(&texture, 0., Color::WHITE, Vec4::ZERO);
         texture.rotated = false;
         texture.frame = Some(dragonbones_core::geom::Rectangle::new(-2., -3., 24., 24.));
-        let trimmed = bind(&texture, 0., Color::WHITE);
-        assert_eq!(meshes.len(), 6);
-        for handle in [original, duplicate, tint, alpha, shifted, rotated, trimmed] {
+        let trimmed = bind(&texture, 0., Color::WHITE, Vec4::ZERO);
+        assert_eq!(meshes.len(), 7);
+        for handle in [
+            original, duplicate, tint, alpha, offset, shifted, rotated, trimmed,
+        ] {
             pool.release(handle.id(), &mut meshes);
         }
         assert!(meshes.is_empty());

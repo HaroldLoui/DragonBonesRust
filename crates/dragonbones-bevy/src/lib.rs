@@ -106,7 +106,7 @@ pub use loading::{
     DragonBonesLoadErrorKind, DragonBonesLoadFailedEvent, DragonBonesReadyEvent, DragonBonesRetry,
     DragonBonesTexturePage, DragonBonesTextureState, DragonBonesTextureStatus,
 };
-pub use material::DragonBonesMaterial;
+pub use material::{ATTRIBUTE_COLOR_OFFSET, DragonBonesMaterial};
 pub use math::{matrix_to_affine3a, slot_z};
 pub use player::{
     DragonBonesAction, DragonBonesCommand, DragonBonesCommandError, DragonBonesCommandErrorKind,
@@ -125,7 +125,7 @@ pub use status::{DragonBonesAnimationStatus, DragonBonesStateId, DragonBonesStat
 
 pub mod prelude {
     pub use crate::{
-        AtlasAsset, ColorTransform, DragonBonesAction, DragonBonesAnimationStatus,
+        ATTRIBUTE_COLOR_OFFSET, AtlasAsset, ColorTransform, DragonBonesAction, DragonBonesAnimationStatus,
         DragonBonesArmature, DragonBonesArmaturePhase, DragonBonesArmatureState,
         DragonBonesAssetError, DragonBonesAttachmentStatus, DragonBonesBlend,
         DragonBonesBoneAttachment, DragonBonesChildArmature, DragonBonesCommand,

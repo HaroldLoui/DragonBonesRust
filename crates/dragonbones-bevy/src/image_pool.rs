@@ -4,6 +4,8 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use std::collections::HashMap;
 
+use crate::material::ATTRIBUTE_COLOR_OFFSET;
+
 pub(crate) struct ImageQuad {
     pub positions: [[f32; 3]; 4],
     pub uvs: [[f32; 2]; 4],
@@ -28,6 +30,7 @@ struct ImageKey {
     positions: [[u32; 3]; 4],
     uvs: [[u32; 2]; 4],
     tint: [u32; 4],
+    color_offset: [u32; 4],
 }
 
 struct Entry {
@@ -48,13 +51,16 @@ impl ImageMeshPool {
         image: AssetId<Image>,
         quad: ImageQuad,
         color: Color,
+        color_offset: Vec4,
     ) -> Handle<Mesh> {
         let tint = color.to_linear().to_f32_array();
+        let offset = color_offset.to_array();
         let key = ImageKey {
             image,
             positions: quad.positions.map(|p| p.map(f32::to_bits)),
             uvs: quad.uvs.map(|uv| uv.map(f32::to_bits)),
             tint: tint.map(f32::to_bits),
+            color_offset: offset.map(f32::to_bits),
         };
         if let Some(handle) = self.handles.get(&key) {
             if meshes.contains(handle) {
@@ -70,6 +76,7 @@ impl ImageMeshPool {
         }
         let mut mesh = quad.into_mesh();
         mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![tint; 4]);
+        mesh.insert_attribute(ATTRIBUTE_COLOR_OFFSET, vec![offset; 4]);
         let handle = meshes.add(mesh);
         self.handles.insert(key.clone(), handle.clone());
         self.entries.insert(handle.id(), Entry { key, slots: 1 });

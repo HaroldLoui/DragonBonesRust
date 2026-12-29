@@ -1,11 +1,10 @@
 //! Shared custom [`Material2d`] cache for the Bevy adapter.
 //!
-//! DragonBones slots need a per-slot tint and a per-slot *blend mode*; neither
-//! justifies one material per slot. The adapter therefore keeps
-//! **one material per `(atlas page image, blend mode)` pair** and bakes the
-//! per-slot color into the mesh vertex color attribute
-//! ([`Mesh::ATTRIBUTE_COLOR`]), exactly like the previous `ColorMaterial`-based
-//! implementation did for colors.
+//! DragonBones slots need a per-slot tint, a per-slot additive color offset,
+//! and a per-slot *blend mode*; none of these justifies one material per slot.
+//! The adapter therefore keeps **one material per `(atlas page image, blend mode)`
+//! pair** and bakes the per-slot color multiplier into [`Mesh::ATTRIBUTE_COLOR`]
+//! and the per-slot additive offset into [`ATTRIBUTE_COLOR_OFFSET`].
 //!
 //! [`DragonBonesMaterial`] is a small custom `Material2d`:
 //!
@@ -25,23 +24,30 @@ use std::collections::HashMap;
 
 use bevy::asset::{Asset, AssetId, AssetPath, Handle, embedded_asset, embedded_path};
 use bevy::image::Image;
-use bevy::mesh::MeshVertexBufferLayoutRef;
+use bevy::mesh::{MeshVertexAttribute, MeshVertexBufferLayoutRef};
 use bevy::prelude::*;
 use bevy::reflect::TypePath;
 use bevy::render::render_resource::{
-    AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError,
+    AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError, VertexFormat,
 };
 use bevy::shader::ShaderRef;
 use bevy::sprite_render::{AlphaMode2d, Material2d, Material2dKey, Material2dPipeline};
 
 use crate::blend::DragonBonesBlend;
 
+/// Per-vertex additive color offset (`[red, green, blue, alpha]`) added after
+/// `texture * vertex_color` and clamped to `[0, 1]` in
+/// `dragonbones_material.wesl`.
+pub const ATTRIBUTE_COLOR_OFFSET: MeshVertexAttribute =
+    MeshVertexAttribute::new("DragonBones_ColorOffset", 988_540_917, VertexFormat::Float32x4);
+
 /// Custom 2D material shared by every DragonBones slot that renders the same
 /// atlas page with the same blend mode.
 ///
-/// The fragment shader is `dragonbones_material.wesl`: it samples the atlas page
-/// and multiplies by the mesh vertex color (the slot tint). Blending is applied
-/// by the fixed-function blend unit, configured per material in
+/// The vertex and fragment shaders live in `dragonbones_material.wesl`: it
+/// samples the atlas page, multiplies by the mesh vertex color (the slot tint),
+/// and adds the per-vertex [`ATTRIBUTE_COLOR_OFFSET`]. Blending is applied by
+/// the fixed-function blend unit, configured per material in
 /// [`Material2d::specialize`].
 #[derive(Asset, AsBindGroup, TypePath, Debug, Clone)]
 // The blend mode selects the pipeline; it is deliberately not a GPU binding.
@@ -52,11 +58,6 @@ pub struct DragonBonesMaterial {
     pub texture: Handle<Image>,
     /// Fixed-function blend mode of this material (also the pipeline key).
     pub blend: DragonBonesBlend,
-    /// Per-material color offset added after the texture * vertex tint.
-    /// Shared materials keep `Vec4::ZERO`; slots with a non-zero DragonBones
-    /// color offset get a dedicated material instead (see `sync.rs`).
-    #[uniform(2)]
-    pub color_offset: Vec4,
 }
 
 impl From<&DragonBonesMaterial> for DragonBonesBlend {
@@ -65,12 +66,20 @@ impl From<&DragonBonesMaterial> for DragonBonesBlend {
     }
 }
 
+fn shader_ref() -> ShaderRef {
+    ShaderRef::Path(
+        AssetPath::from_path_buf(embedded_path!("dragonbones_material.wesl"))
+            .with_source("embedded"),
+    )
+}
+
 impl Material2d for DragonBonesMaterial {
+    fn vertex_shader() -> ShaderRef {
+        shader_ref()
+    }
+
     fn fragment_shader() -> ShaderRef {
-        ShaderRef::Path(
-            AssetPath::from_path_buf(embedded_path!("dragonbones_material.wesl"))
-                .with_source("embedded"),
-        )
+        shader_ref()
     }
 
     fn alpha_mode(&self) -> AlphaMode2d {
@@ -83,9 +92,31 @@ impl Material2d for DragonBonesMaterial {
     fn specialize(
         _pipeline: &Material2dPipeline,
         descriptor: &mut RenderPipelineDescriptor,
-        _layout: &MeshVertexBufferLayoutRef,
+        layout: &MeshVertexBufferLayoutRef,
         key: Material2dKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        let mut vertex_attributes = Vec::with_capacity(4);
+        if layout.0.contains(Mesh::ATTRIBUTE_POSITION) {
+            vertex_attributes.push(Mesh::ATTRIBUTE_POSITION.at_shader_location(0));
+        }
+        if layout.0.contains(Mesh::ATTRIBUTE_UV_0) {
+            vertex_attributes.push(Mesh::ATTRIBUTE_UV_0.at_shader_location(2));
+        }
+        if layout.0.contains(Mesh::ATTRIBUTE_COLOR) {
+            vertex_attributes.push(Mesh::ATTRIBUTE_COLOR.at_shader_location(4));
+        }
+        if layout.0.contains(ATTRIBUTE_COLOR_OFFSET) {
+            descriptor
+                .vertex
+                .shader_defs
+                .push("VERTEX_COLOR_OFFSETS".into());
+            if let Some(fragment) = descriptor.fragment.as_mut() {
+                fragment.shader_defs.push("VERTEX_COLOR_OFFSETS".into());
+            }
+            vertex_attributes.push(ATTRIBUTE_COLOR_OFFSET.at_shader_location(5));
+        }
+        descriptor.vertex.buffers = vec![layout.0.get_layout(&vertex_attributes)?];
+
         // The mesh2d pipeline specializer already put the material color target
         // in place (with `BlendState::ALPHA_BLENDING` for the transparent
         // phase); replace its blend state with the one this material wants.
@@ -143,7 +174,6 @@ impl DragonBonesMaterials {
         let handle = materials.add(DragonBonesMaterial {
             texture: image.clone(),
             blend,
-            color_offset: Vec4::ZERO,
         });
         self.materials.insert(
             key,
@@ -189,7 +219,7 @@ impl DragonBonesMaterials {
     }
 }
 
-/// Registers the embedded fragment shader used by [`DragonBonesMaterial`].
+/// Registers the embedded shader used by [`DragonBonesMaterial`].
 ///
 /// Split out of [`crate::DragonBonesPlugin`] so the plugin's `build` stays
 /// readable; must run before the material plugin so the shader asset exists when

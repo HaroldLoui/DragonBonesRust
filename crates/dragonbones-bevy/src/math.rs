@@ -27,7 +27,7 @@ pub fn write_global_transform(global: &mut Mut<GlobalTransform>, affine: Affine3
 }
 
 /// DragonBones color multiplier and alpha for vertex colors.
-/// A separate material uniform carries the color offsets.
+/// Additive color offsets travel in [`crate::ATTRIBUTE_COLOR_OFFSET`].
 #[must_use]
 pub fn color_from_transform(transform: &ColorTransform, global_alpha: f64) -> Color {
     let alpha = (transform.alpha_multiplier * global_alpha).clamp(0.0, 1.0) as f32;
@@ -45,8 +45,8 @@ pub fn slot_color(slot: &Slot) -> Color {
     color_from_transform(&slot.color_transform, slot.base.global_alpha)
 }
 
-/// DragonBones color offset (added after the multiplier). Kept separate from
-/// the vertex color because a per-slot uniform would break material sharing.
+/// DragonBones color offset (added after the multiplier), baked into
+/// [`crate::ATTRIBUTE_COLOR_OFFSET`] so slots keep sharing one material.
 #[must_use]
 pub fn color_offset_from_transform(transform: &ColorTransform) -> Vec4 {
     Vec4::new(

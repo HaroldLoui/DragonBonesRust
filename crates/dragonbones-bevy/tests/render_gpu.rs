@@ -230,6 +230,23 @@ fn render_case(
     let frame = read(app);
     assert_pixel(&frame, 84, black);
     assert_pixel(&frame, 108, green);
+    // Apply an additive red color offset (green + red => yellow) while keeping
+    // the single shared material asset.
+    {
+        let mut runtime = app
+            .world_mut()
+            .get_non_send_mut::<DragonBonesRuntime>()
+            .unwrap();
+        let slot = &mut runtime.factory.armature_mut(children[1]).slots[0];
+        slot.color_transform.red_offset = 1.0;
+    }
+    let yellow = [255, 255, 0];
+    let frame = read(app);
+    assert_pixel(&frame, 108, yellow);
+    assert_eq!(
+        app.world().resource::<Assets<DragonBonesMaterial>>().len(),
+        1
+    );
     for root in roots {
         app.world_mut().entity_mut(root).despawn();
     }

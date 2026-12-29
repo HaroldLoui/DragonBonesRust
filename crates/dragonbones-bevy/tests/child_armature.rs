@@ -773,7 +773,6 @@ fn shared_quads_follow_slot_identity_when_draw_order_changes() {
         arm.animation.reset();
         arm.slots[0].z_index = -1.0;
         arm.z_index_dirty = true;
-        arm.slots[0].color_transform.red_offset = 0.25;
         arm.slots[0].blend_mode = dragonbones_core::core::enums::BlendMode::Add;
         runtime.factory.advance_one(id, 0.);
     }
@@ -781,6 +780,26 @@ fn shared_quads_follow_slot_identity_when_draw_order_changes() {
     assert!(translation(&app, a).z < translation(&app, b).z);
     assert_eq!(mesh(&app, a), shared);
     assert_eq!(mesh(&app, b), shared);
+    // Color offset is baked into the mesh vertex attribute, so changing it
+    // makes slot `a` private without splitting the shared Add material.
+    app.world_mut()
+        .get_non_send_mut::<DragonBonesRuntime>()
+        .unwrap()
+        .factory
+        .armature_mut(id)
+        .slots[0]
+        .color_transform
+        .red_offset = 0.25;
+    app.world_mut().run_schedule(PostUpdate);
+    let private = mesh(&app, a);
+    assert_ne!(private, shared);
+    assert_eq!(mesh(&app, b), shared);
+    assert_eq!(
+        app.world()
+            .resource::<Assets<dragonbones_bevy::DragonBonesMaterial>>()
+            .len(),
+        2
+    );
     app.world_mut()
         .get_non_send_mut::<DragonBonesRuntime>()
         .unwrap()
@@ -790,7 +809,7 @@ fn shared_quads_follow_slot_identity_when_draw_order_changes() {
         .base
         .global_alpha = 0.25;
     app.world_mut().run_schedule(PostUpdate);
-    assert_ne!(mesh(&app, a), shared);
+    assert_eq!(mesh(&app, a), private);
     assert_eq!(mesh(&app, b), shared);
     app.world_mut().entity_mut(root).despawn();
     app.update();

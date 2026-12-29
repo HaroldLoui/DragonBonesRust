@@ -10,8 +10,9 @@ use crate::math::{
     matrix_to_affine3a, slot_color, slot_color_offset, slot_z, write_global_transform,
 };
 use crate::render::{
-    DragonBonesSlotVisual, SlotRenderKind, apply_vertex_color, build_slot_visual, slot_deform,
-    update_surface_positions, update_unskinned_positions, update_weighted_positions,
+    DragonBonesSlotVisual, SlotRenderKind, apply_vertex_color, apply_vertex_color_offset,
+    build_slot_visual, slot_deform, update_surface_positions, update_unskinned_positions,
+    update_weighted_positions,
 };
 use crate::runtime::{
     ArmatureBinding, DragonBonesAttachmentStatus, DragonBonesBoneAttachment,
@@ -308,12 +309,10 @@ pub(crate) fn sync_dragonbones(
                 atlas_page_changed = true;
             }
             let blend = DragonBonesBlend::from_core(slot.blend_mode);
-            let offset = slot_color_offset(slot);
-            if atlas_page_changed || visual.blend != blend || visual.color_offset != offset {
+            if atlas_page_changed || visual.blend != blend {
                 visual.blend = blend;
-                visual.color_offset = offset;
                 sync_material(
-                    &mut visual,
+                    &visual,
                     &mut material,
                     binding,
                     &mut materials,
@@ -322,6 +321,7 @@ pub(crate) fn sync_dragonbones(
             }
 
             let color = slot_color(slot);
+            let offset = slot_color_offset(slot);
             let visual_hash = slot_visual_hash(slot);
             let rebuild = recover
                 || atlas_page_changed
@@ -329,9 +329,10 @@ pub(crate) fn sync_dragonbones(
                 || visual.content_hash != visual_hash;
             let owned = &mut binding.slots[slot_ref.slot.index()].1;
             // Only image quads can be pooled. Rebuilding a shared quad also
-            // handles tint-only writes without cloning and then discarding buffers.
+            // handles tint/offset-only writes without cloning and then discarding buffers.
             let replace = recover
-                || ((rebuild || visual.color != color) && !image_pool.try_make_private(owned.id()));
+                || ((rebuild || visual.color != color || visual.color_offset != offset)
+                    && !image_pool.try_make_private(owned.id()));
             if rebuild || replace {
                 let (mesh, kind, weighted, unskinned) = build_slot_visual(
                     slot,
@@ -351,6 +352,7 @@ pub(crate) fn sync_dragonbones(
                 visual.last_display_frame = slot.display_frame;
                 visual.content_hash = visual_hash;
                 visual.color = color;
+                visual.color_offset = offset;
                 visual.weighted = weighted;
                 visual.unskinned = unskinned;
             } else if visual.kind == SlotRenderKind::ArmatureSpace
@@ -372,11 +374,17 @@ pub(crate) fn sync_dragonbones(
                 update_unskinned_positions(unskinned, slot_deform(slot), &mut mesh);
             }
 
-            if visual.color != color
+            if (visual.color != color || visual.color_offset != offset)
                 && let Some(mut mesh) = meshes.get_mut(&mesh_handle.0)
             {
-                apply_vertex_color(&mut mesh, color);
-                visual.color = color;
+                if visual.color != color {
+                    apply_vertex_color(&mut mesh, color);
+                    visual.color = color;
+                }
+                if visual.color_offset != offset {
+                    apply_vertex_color_offset(&mut mesh, offset);
+                    visual.color_offset = offset;
+                }
             }
         }
 
@@ -394,45 +402,16 @@ pub(crate) fn sync_dragonbones(
     }
 }
 
-/// Resolve simultaneous page, blend and offset changes once. A binding owns
-/// one reference per shared material until teardown. Nonzero offsets use a
-/// dedicated uniform for this slot.
+/// Resolve simultaneous page and blend changes once. A binding owns one
+/// reference per shared material until teardown.
 fn sync_material(
-    visual: &mut DragonBonesSlotVisual,
+    visual: &DragonBonesSlotVisual,
     material: &mut MeshMaterial2d<DragonBonesMaterial>,
     binding: &mut ArmatureBinding,
     materials: &mut Assets<DragonBonesMaterial>,
     cache: &mut DragonBonesMaterials,
 ) {
     let image = &visual.atlas_image;
-    if visual.color_offset != Vec4::ZERO {
-        if let Some(handle) = &visual.offset_material {
-            if let Some(mut asset) = materials.get_mut(handle) {
-                if asset.texture != *image {
-                    asset.texture = image.clone();
-                }
-                asset.blend = visual.blend;
-                asset.color_offset = visual.color_offset;
-            }
-        } else {
-            let handle = materials.add(DragonBonesMaterial {
-                texture: image.clone(),
-                blend: visual.blend,
-                color_offset: visual.color_offset,
-            });
-            binding.dynamic_materials.push(handle.clone());
-            visual.offset_material = Some(handle.clone());
-            *material = MeshMaterial2d(handle);
-        }
-        return;
-    }
-
-    if let Some(handle) = visual.offset_material.take() {
-        materials.remove(handle.id());
-        binding
-            .dynamic_materials
-            .retain(|dynamic| dynamic.id() != handle.id());
-    }
     let key = MaterialKey::new(image, visual.blend);
     if binding.materials.insert(key) {
         *material = MeshMaterial2d(cache.acquire(image, visual.blend, materials));
