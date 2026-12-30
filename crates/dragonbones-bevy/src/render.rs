@@ -468,17 +468,13 @@ fn empty_mesh() -> Mesh {
 }
 
 fn image_quad(slot: &Slot, texture: &TextureData, atlas_size: UVec2) -> ImageQuad {
-    let frame = texture.frame;
-    // Core's pivot already includes the trimmed frame offset. Local vertices are
-    // the content rectangle, shifted so the pivot is the origin. A rotated atlas
-    // region stores the content rotated 90 degrees, so the content size is the
-    // swapped region size (TS `Slot.ts:422-424` only does this without a trim
-    // frame).
+    // Core's `pivot_x`/`pivot_y` already includes the trimmed frame offset
+    // (`pivot * frame_size * scale + frame_xy * scale`, matching TS `Slot.ts:427-432`),
+    // so the trimmed image quad starts at `(-pivot_x, -pivot_y)` directly.
+    // Subtracting `frame.x` / `frame.y` here would shift trimmed sprites off-center.
     let (content_width, content_height) = image_content_size(texture);
-    let content_x = frame.map_or(0.0, |frame| -frame.x);
-    let content_y = frame.map_or(0.0, |frame| -frame.y);
-    let x0 = (content_x - slot.pivot_x) as f32;
-    let y0 = (content_y - slot.pivot_y) as f32;
+    let x0 = (-slot.pivot_x) as f32;
+    let y0 = (-slot.pivot_y) as f32;
     let x1 = x0 + content_width;
     let y1 = y0 + content_height;
 
@@ -940,7 +936,8 @@ mod tests {
         let rotated = bind(&texture, 0., Color::WHITE, Vec4::ZERO);
         texture.rotated = false;
         texture.frame = Some(dragonbones_core::geom::Rectangle::new(-2., -3., 24., 24.));
-        let trimmed = bind(&texture, 0., Color::WHITE, Vec4::ZERO);
+        // Core adds `frame.x` into `slot.pivot_x` when a trim frame is present.
+        let trimmed = bind(&texture, -2., Color::WHITE, Vec4::ZERO);
         assert_eq!(meshes.len(), 7);
         for handle in [
             original, duplicate, tint, alpha, offset, shifted, rotated, trimmed,
@@ -985,6 +982,33 @@ mod tests {
         assert_eq!(
             uvs(&mesh),
             vec![[0.0, 0.0], [0.5, 0.0], [0.5, 0.25], [0.0, 0.25],]
+        );
+    }
+
+    #[test]
+    fn trimmed_image_quad_does_not_double_apply_frame_offset() {
+        use dragonbones_core::geom::Rectangle;
+        // 100x100 untrimmed image with a 10x10 trimmed region at untrimmed (20, 20),
+        // pivoted at the untrimmed center (50, 50). Core sets pivot = 0.5*100 + (-20) = 30.
+        let texture = TextureData {
+            region: Rectangle::new(0.0, 0.0, 10.0, 10.0),
+            frame: Some(Rectangle::new(-20.0, -20.0, 100.0, 100.0)),
+            ..TextureData::default()
+        };
+        let slot = Slot {
+            pivot_x: 30.0,
+            pivot_y: 30.0,
+            ..Slot::default()
+        };
+        let mesh = image_quad(&slot, &texture, UVec2::new(64, 64)).into_mesh();
+        assert_eq!(
+            positions(&mesh),
+            vec![
+                [-30.0, -30.0, 0.0],
+                [-20.0, -30.0, 0.0],
+                [-20.0, -20.0, 0.0],
+                [-30.0, -20.0, 0.0],
+            ]
         );
     }
 
