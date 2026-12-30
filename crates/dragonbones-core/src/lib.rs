@@ -1,14 +1,15 @@
-//! DragonBones 运行时核心（纯逻辑，f64 全程，不依赖 Bevy）。
+//! Pure-Rust DragonBones 2D skeletal animation runtime core (`f64` math,
+//! engine-agnostic with no renderer dependencies).
 //!
-//! 分阶段对齐 `DragonBonesJS/DragonBones/src/dragonBones/`：
-//! - [`geom`]：`geom/*.ts` 5 个数学类
-//! - [`core`]：`core/BaseObject`、`core/DragonBones` 静态部分与全部枚举
-//! - [`model`]：`model/*.ts` 11 个数据模型
-//! - [`parser`]：`ObjectDataParser`（JSON → model/IR）
-//! - [`animation`]：`animation/*.ts`（阶段 3 占位，阶段 4 实现）
-//! - [`armature`]：`armature/*.ts` 运行时层（阶段 3）
-//! - [`event`]：`event/EventObject.ts`（阶段 3 最小骨架，阶段 5 收口）
-//! - [`factory`]：`factory/BaseFactory.ts` 装配逻辑（阶段 3）
+//! Architecture mirrors `DragonBonesJS/DragonBones/src/dragonBones/`:
+//! - [`geom`]: 2D math types (`Matrix`, `Transform`, `Point`, `Rectangle`, `ColorTransform`)
+//! - [`core`]: Runtime constants and DragonBones enums
+//! - [`model`]: Parsed skeleton, armature, skin, animation, constraint, and atlas models
+//! - [`parser`]: JSON (`ObjectDataParser`) and binary (`BinaryDataParser`) parsers
+//! - [`armature`]: Runtime `Armature`, `Bone`, `Slot`, `Surface`, constraints, and pose cache
+//! - [`animation`]: `Animation`, `AnimationState`, `WorldClock`, blending, masks, and timelines
+//! - [`event`]: `EventObject` and event dispatcher traits
+//! - [`factory`]: `BaseFactory` for asset registration, armature assembly, and runtime replacement
 
 pub mod animation;
 pub mod armature;

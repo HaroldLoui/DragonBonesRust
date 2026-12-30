@@ -4,7 +4,7 @@ Bevy 0.20 adapter for `dragonbones-core`.
 
 ## Usage
 
-Start with the [playable example](../dragonbones-game/README.md). Its only direct
+Start with the [playable example](https://github.com/HaroldLoui/DragonBonesRust/blob/main/crates/dragonbones-game/README.md). Its only direct
 dependencies are `bevy` and `dragonbones-bevy`. The prelude exports the gameplay
 API, including the command and loading errors, `DragonBonesFadeOutMode`,
 `DragonBonesEventObject`, `ColorTransform` and the scheduling sets. Import
@@ -207,7 +207,7 @@ Use `DragonBonesTarget::Layer(i)`, `DragonBonesTarget::Group(name)` or a
 selection reports `StateNotFound`. The existing `set_layer`, `set_group`,
 `set_loop` and `fade_out` still affect every active state. An explicit
 `with_time_scale` on an `All` switch sets the armature speed. A selective
-overlay keeps its own override. See [integration tests](tests/public_api.rs).
+overlay keeps its own override. See [integration tests](https://github.com/HaroldLoui/DragonBonesRust/blob/main/crates/dragonbones-bevy/tests/public_api.rs).
 
 ## World queries and attachments
 
@@ -291,8 +291,8 @@ sharing and clean-pose skipping have their own switches below.
   atlas handles. Referenced textures, including inactive frames, are
   checked before committing the replacement.
 - `set_slot_tint`, `set_slot_visible`, `set_armature_alpha` and `set_flip`
-  change visual properties. See the [game](../dragonbones-game/src/level.rs)
-  and [multi-page tests](tests/multi_atlas.rs).
+  change visual properties. See the [game](https://github.com/HaroldLoui/DragonBonesRust/blob/main/crates/dragonbones-game/src/level.rs)
+  and [multi-page tests](https://github.com/HaroldLoui/DragonBonesRust/blob/main/crates/dragonbones-bevy/tests/multi_atlas.rs).
 
 ## Rendering details
 
@@ -311,8 +311,8 @@ render resources, but Core retains ownership until the parent is disposed.
 The child is recreated when the parent is rebuilt. The root's `Visibility`
 controls its subtree. `DragonBonesSorting::armature_z_step` adds a depth
 offset per top-level armature and each slot adds `draw_rank * 0.001`.
-The [schedule tests](tests/schedule.rs) cover transform propagation and
-the [GPU test](tests/render_gpu.rs) checks ordering and mesh changes.
+The [schedule tests](https://github.com/HaroldLoui/DragonBonesRust/blob/main/crates/dragonbones-bevy/tests/schedule.rs) cover transform propagation and
+the [GPU test](https://github.com/HaroldLoui/DragonBonesRust/blob/main/crates/dragonbones-bevy/tests/render_gpu.rs) checks ordering and mesh changes.
 
 ## Lifecycle: despawn → dispose
 
@@ -353,12 +353,13 @@ fn enable_sharing(app: &mut App) {
 ```
 
 The choice applies to new roots and their children. Identical atlas image,
-local positions, UVs and linear vertex color allow slots to share one mesh.
-Transforms, visibility, sorting and material offsets remain independent.
+local positions, UVs, linear vertex color and additive color offset allow slots
+to share one mesh. Transforms, visibility and sorting remain independent.
 Compatible adjacent draws can batch. Separate depth ranges may still split
 those batches. Empty displays and all mesh displays stay private.
 
-A tint, global alpha or display write makes that slot private until teardown.
+A tint, color offset, global alpha or display write makes that slot private
+until teardown.
 Switching the flag off only affects future builds. To disable sharing for
 existing instances, turn it off and rebuild their roots. Keep it off if game
 code edits `Assets<Mesh>` directly, since those writes affect every slot
@@ -367,28 +368,29 @@ removed, the adapter rebuilds a private mesh from the current display.
 
 ## Materials, per-slot color and blend modes
 
-Slots need a per-slot tint, blend mode and (for multi-atlas rigs) atlas page.
-The adapter creates **one shared `DragonBonesMaterial` per `(atlas page image,
-blend mode)`** (`src/material.rs`) and bakes the DragonBones color multiplier +
-global alpha into the mesh `ATTRIBUTE_COLOR` attribute. A non-zero color offset
-uses a **dedicated per-slot material** (same `(image, blend)` otherwise) whose
-`color_offset` uniform is updated in place, so offsets do not break sharing for
-ordinary slots.
+Slots need a per-slot tint, additive color offset, blend mode and (for
+multi-atlas rigs) atlas page. The adapter creates **one shared
+`DragonBonesMaterial` per `(atlas page image, blend mode)`** (`src/material.rs`),
+bakes the DragonBones color multiplier + global alpha into
+`Mesh::ATTRIBUTE_COLOR`, and bakes the additive color offset into the custom
+vertex attribute `ATTRIBUTE_COLOR_OFFSET` (`Float32x4`). Slots with non-zero
+color offsets (such as hit-flash effects) continue sharing the same material
+and bind group without allocating per-slot materials.
 
 `DragonBonesMaterial` is a small custom `Material2d`:
 
-- its material bindings are the atlas page texture, sampler and `color_offset`
-  uniform;
+- its material bindings are only the atlas page texture and sampler;
 - the blend mode is forwarded through `#[bind_group_data(DragonBonesBlend)]`, so
   Bevy compiles one pipeline per blend mode and every slot sharing
   `(image, blend)` shares one material asset and bind group;
-- `specialize` replaces the color target's blend state:
-  Normal `SrcAlpha/OneMinusSrcAlpha`, Add `SrcAlpha/One`, Multiply
-  `Dst/OneMinusSrcAlpha`, Screen `One/OneMinusSrc` (all `BlendOperation::Add`,
-  alpha component always `OVER`);
-- the fragment shader (`src/dragonbones_material.wesl`) samples the atlas,
-  multiplies by the vertex color, adds `color_offset`, then mirrors
-  `ColorMaterial`'s output/tonemapping tail.
+- `specialize` binds `ATTRIBUTE_COLOR_OFFSET` at shader location 5 and replaces
+  the color target's blend state: Normal `SrcAlpha/OneMinusSrcAlpha`, Add
+  `SrcAlpha/One`, Multiply `Dst/OneMinusSrcAlpha`, Screen `One/OneMinusSrc`
+  (all `BlendOperation::Add`, alpha component always `OVER`);
+- the vertex and fragment shaders (`src/dragonbones_material.wesl`) forward the
+  per-vertex color offset, sample the atlas, multiply by the vertex color, add
+  `color_offset` clamped to `[0, 1]`, then mirror `ColorMaterial`'s
+  output/tonemapping tail.
 
 Notes:
 

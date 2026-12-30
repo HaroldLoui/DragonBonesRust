@@ -3,11 +3,15 @@ name = "dragonbones-bevy"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "Bevy adapter for the DragonBones runtime reimplementation"
+description = "Bevy 0.20 2D skeletal animation adapter for dragonbones-core"
+readme = "README.md"
 repository.workspace = true
+keywords = ["dragonbones", "bevy", "skeletal-animation", "2d", "gamedev"]
+categories = ["game-development", "rendering"]
+exclude = ["tests/*"]
 
 [dependencies]
-dragonbones-core = { path = "../dragonbones-core" }
+dragonbones-core = { path = "../dragonbones-core", version = "0.1.0" }
 bevy = { version = "0.20", default-features = false, features = ["2d", "png"] }
 serde_json = { workspace = true }
 log = { workspace = true }
